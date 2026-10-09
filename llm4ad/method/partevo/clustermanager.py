@@ -39,8 +39,6 @@ from codebleu import calc_codebleu
 from sklearn.decomposition import PCA
 from sklearn.preprocessing import StandardScaler
 from sklearn.cluster import KMeans
-import seaborn as sns
-import matplotlib.pyplot as plt
 
 
 def get_bert_embeddings(texts: List[str], model_path: str = None) -> np.ndarray:
@@ -164,6 +162,9 @@ def individual_feature(population: List[Evoind],
 
         if save_path:
             try:
+                # Debug-only plotting deps; seaborn is not in requirements.txt.
+                import seaborn as sns
+                import matplotlib.pyplot as plt
                 plt.figure(figsize=(8, 6))
                 sns.heatmap(all_features_reduced, annot=False, cmap='Blues', xticklabels=False, yticklabels=False)
                 plt.title('PCA of All Features')
@@ -192,10 +193,12 @@ class ClusterManager:
     5. Implements resource allocation (resource tilt) based on cluster performance.
     """
 
+    SUPPORTED_OPERATORS = ('re', 'se', 'cn', 'lge')
+
     def __init__(self,
                  pop_size: int = 16,
                  n_clusters: int = 4,
-                 intra_operators: Tuple[str, ...] = ('re', 'se', 'cc', 'lge'),
+                 intra_operators: Tuple[str, ...] = ('re', 'se', 'cn', 'lge'),
                  intra_operators_parent_num: Dict[str, int] = None,
                  intra_operators_frequency: Optional[Dict] = None,
                  use_resource_tilt: bool = False,
@@ -225,8 +228,13 @@ class ClusterManager:
 
         self.is_initialized = False
 
+        # The sampling loop in partevo.py silently skips unknown operators, so reject them here.
+        unknown_ops = set(intra_operators) - set(self.SUPPORTED_OPERATORS)
+        if unknown_ops:
+            raise ValueError(f"Unsupported operators {sorted(unknown_ops)}; choose from {self.SUPPORTED_OPERATORS}")
+
         # --- Operator Weighted Sequence ---
-        default_parent_num = {'re': 1, 'se': 1, 'cc': 1, 'lge': 1}
+        default_parent_num = {'re': 1, 'se': 1, 'cn': 1, 'lge': 1}
         self.intra_cluster_operators_parent_num = intra_operators_parent_num or default_parent_num
 
         # Expand operators based on frequency for weighted random selection
@@ -405,7 +413,7 @@ class ClusterManager:
                         if not any(f.body == cluster_best_evo.function.body for f in parents):
                             parents.append(cluster_best_evo.function)
 
-            return parents, operator, chosen_c_id
+            return parents, operator, int(chosen_c_id)
 
     def register_function(self, offspring: Function, from_which_cluster: int = None):
         """

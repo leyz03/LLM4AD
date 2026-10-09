@@ -54,7 +54,7 @@ class PartEvo:
                  max_generations: Optional[int] = 10,
                  max_sample_nums: Optional[int] = 100,
                  pop_size: int = 16,
-                 operators: tuple = ('re', 'se', 'cc', 'lge'),
+                 operators: tuple = ('re', 'se', 'cn', 'lge'),
                  operators_parent_num: Optional[Dict] = None,
                  operators_frequency: Optional[Dict] = None,
                  num_samplers: int = 1,
@@ -335,7 +335,8 @@ class PartEvo:
                                                    messages=operator_messages,
                                                    operator_name='re',
                                                    reflction=generated_reflection,
-                                                   parent_number=[primary_parent_id]
+                                                   parent_number=[primary_parent_id],
+                                                   from_which_cluster=working_cluster_id
                                                    )
                     if not self._continue_loop():
                         break
@@ -378,7 +379,8 @@ class PartEvo:
                         prompt="",
                         messages=operator_messages,
                         operator_name='se',
-                        parent_number=[primary_parent_id]
+                        parent_number=[primary_parent_id],
+                        from_which_cluster=working_cluster_id
                     )
 
                     if not self._continue_loop():
@@ -394,7 +396,8 @@ class PartEvo:
                         prompt="",
                         messages=operator_messages,
                         operator_name='cn',
-                        parent_number=parent_ids
+                        parent_number=parent_ids,
+                        from_which_cluster=working_cluster_id
                     )
                     if not self._continue_loop():
                         break
@@ -410,7 +413,8 @@ class PartEvo:
                         prompt="",
                         messages=operator_messages,
                         operator_name='lge',
-                        parent_number=parent_ids
+                        parent_number=parent_ids,
+                        from_which_cluster=working_cluster_id
                     )
                     if not self._continue_loop():
                         break

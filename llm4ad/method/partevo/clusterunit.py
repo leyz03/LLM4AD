@@ -49,13 +49,13 @@ class ClusterUnit:
     OPERATOR_SELECTION_MAP = {
         're': 'tournament',
         'se': 'tournament',
-        'cc': 'tournament',
+        'cn': 'tournament',
         'lge': 'random'
     }
 
     def __init__(self, cluster_id: int,
                  max_pop_size: int,
-                 intra_operators: Tuple[str, ...],  # ('re', 'se', 'cc', 'lge')
+                 intra_operators: Tuple[str, ...],  # ('re', 'se', 'cn', 'lge')
                  intra_operators_parent_num: Dict[str, int],
                  pop: List[Evoind] | ClusterUnit | None = None,
                  ):
@@ -65,7 +65,7 @@ class ClusterUnit:
         Args:
             cluster_id: Unique identifier for this cluster/niche.
             max_pop_size: Maximum number of individuals allowed in the sub-population.
-            intra_operators: Tuple of operator names (e.g., 're', 'se', 'cc', 'lge').
+            intra_operators: Tuple of operator names (e.g., 're', 'se', 'cn', 'lge').
             intra_operators_parent_num: Dictionary mapping operators to required parent counts.
             pop: Initial population or existing ClusterUnit to clone from.
         """
@@ -87,8 +87,8 @@ class ClusterUnit:
         self._lock = RLock()
 
         self.intra_operators = intra_operators
-        # Default requirement: cc needs 1 internal parent (the other is provided externally).
-        self.intra_operators_parent_num = intra_operators_parent_num or {'re': 1, 'se': 1, 'cc': 1, 'lge': 1}
+        # Default requirement: cn needs 1 internal parent (the other is provided externally).
+        self.intra_operators_parent_num = intra_operators_parent_num or {'re': 1, 'se': 1, 'cn': 1, 'lge': 1}
         self._intra_operators_iterator = itertools.cycle(self.intra_operators)
 
     def __len__(self):
@@ -183,7 +183,7 @@ class ClusterUnit:
                 number = self.intra_operators_parent_num.get(current_operator, 1)
 
                 # Determine if the operator requires external collaboration (e.g., Crossover)
-                if current_operator == 'cc':
+                if current_operator == 'cn':
                     need_external_help = True
                 elif current_operator == 'lge':
                     need_external_help = True
