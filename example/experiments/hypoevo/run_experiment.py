@@ -18,7 +18,9 @@ import signal
 import shlex
 import subprocess
 import sys
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[2]
@@ -130,7 +132,9 @@ class BaselineRecorder:
             score = None
         with self.path.open('a') as f:
             f.write(json.dumps({'id': self.attempts, 'score': score, 'code': program,
-                                'calls': self.llm.calls, 'best_score': self.best.score}) + '\n')
+                                'concept': func.algorithm, 'calls': self.llm.calls,
+                                'total_tokens': self.llm.usage.get('total_tokens', 0),
+                                'best_score': self.best.score}) + '\n')
 
     def finish(self):
         pass
@@ -161,7 +165,7 @@ def run_worker(config, task_name, method, seed, out):
         from llm4ad.tools.llm.llm_api_https import HttpsApi
         load_env(config['dotenv'])
         delegate = HttpsApi(host=config['endpoint'], model=config['model'],
-                            key=os.environ['LLM4AD_API_KEY'], max_retries=1,
+                            key=os.environ['LLM4AD_API_KEY'], max_retries=config.get('llm_retries', 1),
                             do_auto_trim=False, **config['llm'])
     llm = BudgetedLLM(delegate, config['max_calls'], out / 'llm_trace.jsonl')
     if method == 'eoh':
@@ -229,6 +233,8 @@ def main():
     parser.add_argument('--seeds', nargs='+', type=int)
     parser.add_argument('--tasks', nargs='+', choices=['tsp', 'cvrp'])
     parser.add_argument('--max-calls', type=int)
+    parser.add_argument('--jobs', type=int, default=1,
+                        help='concurrent run workers (API rate limits permitting)')
     parser.add_argument('--dotenv', type=Path, default=ROOT / '.env')
     parser.add_argument('--worker', nargs=3, metavar=('TASK', 'METHOD', 'SEED'))
     args = parser.parse_args()
@@ -286,6 +292,7 @@ def main():
     if resolved.exists() and json.loads(resolved.read_text())['fingerprint'] != config['fingerprint']:
         raise ValueError('output directory belongs to a different protocol/source; choose a new one')
     dump(resolved, config)
+    pending = []
     for task_name, method, seed in runs:
         run_dir = out / task_name / method / str(seed)
         result_path = run_dir / 'result.json'
@@ -293,6 +300,13 @@ def main():
             continue
         if run_dir.exists() and any(run_dir.iterdir()):
             raise ValueError(f'Incomplete run at {run_dir}; preserve it and choose a new output directory')
+        pending.append((task_name, method, seed, run_dir))
+    stopped = threading.Event()
+
+    def launch(task_name, method, seed, run_dir):
+        # After any incomplete run, do not start new paid work; running workers finish.
+        if stopped.is_set():
+            return None
         run_dir.mkdir(parents=True, exist_ok=True)
         command = [sys.executable, str(Path(__file__).resolve()), '--config', str(resolved),
                    '--output-dir', str(run_dir), '--worker', task_name, method, str(seed)]
@@ -308,12 +322,22 @@ def main():
                 else:
                     process.kill()
                 process.wait()
-                dump(result_path, {'status': 'timeout', 'task': task_name, 'method': method,
-                                   'seed': seed, 'protocol_fingerprint': config['fingerprint']})
+                dump(run_dir / 'result.json', {'status': 'timeout', 'task': task_name, 'method': method,
+                                               'seed': seed, 'protocol_fingerprint': config['fingerprint']})
                 returncode = 1
         if returncode:
-            print(f'Stopped on incomplete run. Inspect {run_dir / "console.log"}', flush=True)
-            return 1
+            stopped.set()
+            print(f'Incomplete run; no new runs will start. Inspect {run_dir / "console.log"}', flush=True)
+        else:
+            print(f'Finished {task_name}/{method}/{seed}', flush=True)
+        return returncode
+
+    with ThreadPoolExecutor(max_workers=max(1, args.jobs)) as pool:
+        codes = list(pool.map(lambda job: launch(*job), pending))
+    if stopped.is_set():
+        print(f'Stopped: {sum(c == 1 for c in codes)} incomplete, {sum(c is None for c in codes)} not started.',
+              flush=True)
+        return 1
     from analyze_results import analyze
     analyze(out)
     return 0

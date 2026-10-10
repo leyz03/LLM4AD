@@ -11,6 +11,7 @@ import json
 import math
 import random
 import re
+import time
 from dataclasses import asdict
 from pathlib import Path
 
@@ -133,6 +134,7 @@ class HypoEvo:
         return mem.summary
 
     def _step(self, operator):
+        calls_before, tokens_before = self.llm.calls, self.llm.usage.get('total_tokens', 0)
         parents = self.population.select(self.rng, cross=operator == 'cross')
         if not parents:
             operator = 'initialization'
@@ -147,6 +149,7 @@ class HypoEvo:
         self.attempts += 1
         child_id = self.attempts
         hypothesis, proposal, code = None, '', ''
+        concept, eval_seconds = '', None
         metadata_errors = []
         result = {'score': None}
         try:
@@ -179,7 +182,9 @@ class HypoEvo:
             if len(blocks) != 1:
                 raise ValueError('expected one Python code block')
             code = validate_program(blocks[0], self.evaluation.template_program)
+            started = time.monotonic()
             result = normalized_result(self.evaluator.evaluate_program(code))
+            eval_seconds = time.monotonic() - started
             if result['score'] is not None:
                 self.valid += 1
         except BudgetExhausted:
@@ -196,15 +201,32 @@ class HypoEvo:
         }
         self.memory.add(child_id=child_id, parents=parents, operator=operator,
                         hypothesis=hypothesis, child_code=code, result=result)
-        retained = False
+        retained, niche = False, None
         if result['score'] is not None:
-            retained = self.population.register(Candidate(child_id, code, concept, result))
+            child = Candidate(child_id, code, concept, result)
+            retained = self.population.register(child)
+            niche = child.niche
+        # Diagnostic fields are observational only; they never feed back into search.
         with (self.log_dir / 'candidates.jsonl').open('a', encoding='utf-8') as f:
             f.write(json.dumps({'id': child_id, 'operator': operator, 'parent_ids': [p.id for p in parents],
-                                'code': code, 'result': result, 'retained': retained,
-                                'calls': self.llm.calls,
+                                'parent_scores': [p.score for p in parents],
+                                'parent_niches': [p.niche for p in parents],
+                                'code': code, 'concept': concept, 'result': result,
+                                'retained': retained, 'niche': niche,
+                                'evidence_ids': [r['id'] for r in evidence],
+                                'summary_version_used': self.memory.summary_version if summary else None,
+                                'calls_before': calls_before, 'calls': self.llm.calls,
+                                'step_tokens': self.llm.usage.get('total_tokens', 0) - tokens_before,
+                                'total_tokens': self.llm.usage.get('total_tokens', 0),
+                                'eval_seconds': eval_seconds,
                                 'best_score': self.population.best.score if self.population.best else None},
                                ensure_ascii=False, allow_nan=False) + '\n')
+        with (self.log_dir / 'population.jsonl').open('a', encoding='utf-8') as f:
+            f.write(json.dumps({'after_id': child_id, 'calls': self.llm.calls,
+                                'active_partitions': self.population.active_partitions,
+                                'best_id': self.population.best.id if self.population.best else None,
+                                'members': [[x.id, x.niche, x.score] for x in self.population.members]},
+                               allow_nan=False) + '\n')
 
     def run(self):
         if self.initial_candidate is not None:
