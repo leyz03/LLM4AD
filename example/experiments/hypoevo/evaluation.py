@@ -15,8 +15,23 @@ from pathlib import Path
 
 import numpy as np
 
-from llm4ad.base import Evaluation
-from llm4ad.method.hypoevo.hypoevo import validate_program
+from llm4ad.base import Evaluation, SampleTrimmer
+from llm4ad.method.hypoevo.hypoevo import ALLOWED_MODULES, validate_program
+
+# Methods extract candidates with SampleTrimmer; recover only imports this harness accepts.
+SampleTrimmer.hoistable_modules = frozenset(ALLOWED_MODULES)
+
+
+def fix_cvrp_template(template_program):
+    """Upstream annotates rest_capacity as an array, but the harness passes the scalar
+    remaining capacity; models that trusted the annotation indexed it and crashed."""
+    for old, new in [('rest_capacity: np.ndarray', 'rest_capacity: int'),
+                     ('rest_capacity: rest capacity of vehicle',
+                      'rest_capacity: remaining capacity of the current vehicle (a scalar int)')]:
+        if template_program.count(old) != 1:
+            raise ValueError(f'upstream CVRP template changed; expected one {old!r}')
+        template_program = template_program.replace(old, new)
+    return template_program
 
 
 def integer_action(value):
@@ -40,12 +55,17 @@ class RoutingEvaluation(Evaluation):
                     if isinstance(name, ast.Name) and name.id in {'template_program', 'task_description'}:
                         definitions[name.id] = ast.literal_eval(statement.value)
         template_program = definitions['template_program']
+        if task == 'cvrp':
+            template_program = fix_cvrp_template(template_program)
         task_description = definitions['task_description']
+        # validate_program enforces the module allowlist; stating it here lets every method see it.
         super().__init__(template_program=template_program,
                          task_description=task_description +
                          '\nReturn an integer from the provided feasible unvisited nodes. '
                          'For CVRP, depot 0 is also allowed when not already at the depot. '
-                         'Do not modify input arrays. Evaluation score is negative mean tour length.',
+                         'Do not modify input arrays. Evaluation score is negative mean tour length. '
+                         'Place any imports inside the function body; only these modules are available: '
+                         f'{", ".join(ALLOWED_MODULES)}.',
                          timeout_seconds=timeout, safe_evaluate=True, fork_proc=False,
                          exec_code=False)
         self.task, self.size, self.instances = task, size, instances

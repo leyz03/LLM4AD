@@ -136,8 +136,58 @@ class SampleTrimmer:
             code = ''
             for line in lines[func_body_lineno + 1:]:
                 code += line + '\n'
-            return code
+            return cls._hoist_used_imports(lines[:func_body_lineno], code)
         return generated_code
+
+    # Top-level modules whose imports _hoist_used_imports may move; None means any module.
+    # An evaluator with an import allowlist sets this to it: a name from a disallowed module can
+    # sit on a path that never runs or whose exception is swallowed, and hoisting its import
+    # would turn such a program that ran into a rejected one.
+    hoistable_modules = None
+
+    @classmethod
+    def _hoist_used_imports(cls, preface_lines: List[str], body: str) -> str:
+        """Move top-level imports that the function body uses into the body.
+
+        Methods rebuild the program from the template's preface, so imports written above
+        the function were dropped and the body failed with NameError. Unused imports, and
+        imports outside hoistable_modules, are still dropped.
+        """
+        imports = []
+        for line in preface_lines:
+            if not line.startswith(('import ', 'from ')):
+                continue
+            try:
+                node = ast.parse(line).body[0]
+            except SyntaxError:
+                continue  # prose such as "from the analysis above, ..."
+            if not isinstance(node, (ast.Import, ast.ImportFrom)):
+                continue
+            if isinstance(node, ast.ImportFrom) and (node.level or not node.module):
+                continue  # relative imports cannot resolve in the evaluated program
+            modules = {node.module} if isinstance(node, ast.ImportFrom) else {a.name for a in node.names}
+            if cls.hoistable_modules is not None and any(
+                    m.split('.')[0] not in cls.hoistable_modules for m in modules):
+                continue
+            imports.append((line.strip(), {(a.asname or a.name).split('.')[0] for a in node.names}))
+        trimmed = cls.trim_function_body(body) if imports else None
+        if not trimmed or not trimmed.strip():
+            return body
+        try:
+            statements = ast.parse(f'def f():\n{trimmed}').body[0].body
+        except SyntaxError:
+            return body
+        used = {n.id for s in statements for n in ast.walk(s) if isinstance(n, ast.Name)}
+        hoisted = [stmt for stmt, names in imports if names & used]
+        if not hoisted:
+            return body
+        # Insert after a leading docstring, which sample_to_program strips and replaces.
+        first, insert_at = statements[0], 0
+        if isinstance(first, ast.Expr) and isinstance(first.value, ast.Constant) and isinstance(first.value.value, str):
+            insert_at = first.end_lineno - 1  # line 1 is the synthetic header
+        lines = body.splitlines(keepends=True)
+        indent = ' ' * first.col_offset
+        return ''.join(lines[:insert_at] + [f'{indent}{stmt}\n' for stmt in hoisted] + lines[insert_at:])
 
     @classmethod
     def auto_trim(cls, generated_code: str) -> str:

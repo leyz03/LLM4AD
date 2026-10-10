@@ -45,6 +45,10 @@ Schema and prediction checks remain identical for all transport formats.
     return Hypothesis.from_dict(value)
 
 
+# Importable modules for candidates; the routing harness also states them in the task description.
+ALLOWED_MODULES = ('numpy', 'math', 'random', 'statistics', 'collections', 'itertools', 'functools')
+
+
 def validate_program(code, template):
     """Strict interface/AST gate; deliberately not advertised as a security sandbox."""
     tree, reference = ast.parse(code), ast.parse(template)
@@ -57,7 +61,7 @@ def validate_program(code, template):
         raise ValueError('function signature changed')
     if entry.decorator_list:
         raise ValueError('entry decorators not allowed')
-    allowed = {'numpy', 'math', 'random', 'statistics', 'collections', 'itertools', 'functools'}
+    allowed = set(ALLOWED_MODULES)
     blocked_calls = {'open', 'exec', 'eval', 'compile', '__import__', 'getattr', 'setattr',
                      'globals', 'locals', 'vars', 'input', 'breakpoint'}
     for n in tree.body:
