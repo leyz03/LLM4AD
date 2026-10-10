@@ -46,6 +46,8 @@ VARIANTS = {
     'no_summary': {'operators': ('reflection', 'cross')},
     'no_cross': {'operators': ('reflection', 'summary')},
 }
+# Upstream LLM4AD methods, run with their own defaults under the same call budget.
+BASELINES = ('eoh', 'partevo')
 
 
 def dump(path, value):
@@ -168,14 +170,20 @@ def run_worker(config, task_name, method, seed, out):
                             key=os.environ['LLM4AD_API_KEY'], max_retries=config.get('llm_retries', 1),
                             do_auto_trim=False, **config['llm'])
     llm = BudgetedLLM(delegate, config['max_calls'], out / 'llm_trace.jsonl')
-    if method == 'eoh':
-        from llm4ad.method.eoh import EoH
+    if method in BASELINES:
         scalar_task = copy.copy(train)
         scalar_task.detailed = False
         recorder = BaselineRecorder(baseline, out / 'candidates.jsonl', llm)
-        search = EoH(llm=llm, evaluation=scalar_task, profiler=recorder,
-                     max_generations=None, max_sample_nums=config['max_calls'],
-                     pop_size=config['population_size'], num_samplers=1, num_evaluators=1)
+        common = dict(llm=llm, evaluation=scalar_task, profiler=recorder,
+                      max_generations=None, max_sample_nums=config['max_calls'],
+                      pop_size=config['population_size'], num_samplers=1, num_evaluators=1)
+        if method == 'eoh':
+            from llm4ad.method.eoh import EoH
+            search = EoH(**common)
+        else:
+            from llm4ad.method.partevo import PartEvo
+            # PartEvo counts parsed programs only (re/se add LLM calls); BudgetedLLM caps the calls.
+            search = PartEvo(partition_number=config['partitions'], **common)
         search.run()
         best, attempts, valid = recorder.best, recorder.attempts, recorder.valid
     else:
@@ -209,6 +217,7 @@ def run_worker(config, task_name, method, seed, out):
 def source_hash():
     paths = list((ROOT / 'llm4ad/method/hypoevo').glob('*.py')) + list(HERE.glob('*.py'))
     paths += list((ROOT / 'llm4ad/method/eoh').glob('*.py'))
+    paths += list((ROOT / 'llm4ad/method/partevo').glob('*.py'))
     paths += list((ROOT / 'llm4ad/base').glob('*.py'))
     paths += [ROOT / 'llm4ad/tools/llm/llm_api_https.py']
     paths += [ROOT / p for p in ('llm4ad/__init__.py', 'llm4ad/method/__init__.py', 'llm4ad/task/__init__.py')]
@@ -229,7 +238,7 @@ def main():
     mode.add_argument('--smoke', action='store_true')
     mode.add_argument('--dry-run', action='store_true')
     parser.add_argument('--suite', choices=['pilot', 'ablations'], default='pilot')
-    parser.add_argument('--methods', nargs='+', choices=[*VARIANTS, 'eoh'])
+    parser.add_argument('--methods', nargs='+', choices=[*VARIANTS, *BASELINES])
     parser.add_argument('--seeds', nargs='+', type=int)
     parser.add_argument('--tasks', nargs='+', choices=['tsp', 'cvrp'])
     parser.add_argument('--max-calls', type=int)
@@ -263,7 +272,7 @@ def main():
     if (config['max_calls'] < 1 or not 1 <= config['partitions'] <= config['population_size'] or
             config['task']['train_seed'] == config['task']['test_seed']):
         raise ValueError('invalid budget, population, or non-disjoint data seeds')
-    if any(m not in VARIANTS and m != 'eoh' for m in config['methods']):
+    if any(m not in VARIANTS and m not in BASELINES for m in config['methods']):
         raise ValueError('unknown method')
     config['source_hash'] = source_hash()
     config['python_version'] = sys.version.split()[0]

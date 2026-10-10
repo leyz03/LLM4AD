@@ -130,6 +130,8 @@ class PartEvo:
 
         # Internal counters
         self._tot_sample_nums = 0
+        # Set when an LLM wrapper interrupts a sampler thread (e.g. budget exhausted)
+        self._llm_interrupted = False
 
         # Setup parallel executor for performance evaluation
         assert multi_thread_or_process_eval in ['thread', 'process']
@@ -159,6 +161,9 @@ class PartEvo:
                 print('Batch Init Prompt: ', self.messages_to_string(messages))
             self._sample_evaluate_register(prompt="", operator_name='init',
                                            messages=messages, from_which_cluster=None)
+        except KeyboardInterrupt:
+            # Otherwise init_using_llms keeps respawning threads that fail immediately.
+            self._llm_interrupted = True
         except Exception:
             traceback.print_exc()
 
@@ -455,7 +460,8 @@ class PartEvo:
         batch_num = 0
         while len(
                 self._pool.population) + len(
-            self._pool.next_pop) < self._pop_size and self._tot_sample_nums <= self._initial_sample_nums_max:  # 当被注册的个数还没有超过pop_size初始种群要求大小时
+            self._pool.next_pop) < self._pop_size and self._tot_sample_nums <= self._initial_sample_nums_max \
+                and not self._llm_interrupted:  # 当被注册的个数还没有超过pop_size初始种群要求大小时
             batch_num += 1
             self._multi_threaded_sampling(self._extend_init_population, init_mode=True)
             print(f"Initialization of batch {batch_num} completed")
@@ -479,8 +485,10 @@ class PartEvo:
                 self.init_using_llms()
 
         # Phase 2: Evolutionary Search Loop
-        print("🧬 Starting evolutionary training pipeline...")
-        self._multi_threaded_sampling(self._partevo_multi_threaded_sampling)
+        # Skipped after an interrupted init: with no valid parent, select_parent returns 'error' forever.
+        if not self._llm_interrupted:
+            print("🧬 Starting evolutionary training pipeline...")
+            self._multi_threaded_sampling(self._partevo_multi_threaded_sampling)
 
         # Phase 3: Cleanup and Reporting
         if self._profiler is not None:

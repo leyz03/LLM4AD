@@ -78,3 +78,10 @@ sbatch example/experiments/hypoevo/submit_budget150.sh      # 运行实验并自
   - **这个格子的主结果仍是原始运行**，重跑的结果只作补充。
   - **分析修正（预先登记，对所有方法和候选一律适用）：** 实验结束后，`diagnose.py` 离线评估测试集时，超时按实例数放大（30 秒 × 64/16 = 120 秒），使每个实例分到的时间与搜索时相同。runner 在搜索过程中写入 `result.json` 的测试分数保持原样，不改写。
   - `diagnose.py` 要等全部运行结束后再修改，因为它参与协议哈希。
+- **2026-10-09，扩展：加入修复版 PartEvo。** 原矩阵里没有 PartEvo。LLM4AD 自带的 PartEvo 有两个 bug：子代从不进入任何生态位；默认算子 `cc` 在主循环里没有分支、被静默跳过，而示例用的 `cn` 又拿不到别的生态位的父代。修复见提交 1d3f2ed。另外加了一处保护：初始化阶段 LLM 抛出中断（预算用完或 API 故障）时直接结束，不再空转。修复前的 PartEvo 结果不能当基线。
+  - 协议与 budget150 相同：同一个配置文件、任务、数据种子、5 个种子、每次 150 次调用、同一个模型和 endpoint。PartEvo 用它自己的默认算子（re/se/cn/lge），pop_size 16、4 个生态位，和 EoH 一样从大模型初始化（不注入最近邻种子），按真实调用数截断。re 和 se 会额外调用大模型，所以产出的程序数少于调用数。
+  - runner 加入了 PartEvo，协议哈希也纳入了 PartEvo 源码，源码哈希因此改变，结果写到 `outputs/budget150_partevo/`，用 `submit_budget150_partevo.sh` 提交，续跑规则与 `submit_budget150_resume2.sh` 相同。
+  - 主比较（运行前登记）：`diagnose.py` 离线算出的测试成本（超时按实例数放大），与 budget150 中同种子的 eoh、hypoevo、no_memory 做配对比较。5 个种子只作描述，不下显著性结论。
+  - 运行结束前，不修改 `run_experiment.py`、`diagnose.py`、`test_*.py`、`evaluation.py`、`llm4ad/method/partevo/*` 等参与哈希的文件。
+- **2026-10-09 02:43，作业 39784569。** 10 个 PartEvo 运行在第 40–49 次调用时几乎同时遇到 `HttpsApiFatalError`（HTTP 4xx，但不是 408 或 429；原始报错按设计没有写进日志），全部因 `api_error` 中断。02:48 用同一配置发了一个极小的探测请求，返回正常，判断是服务端的一次短暂事件。续跑逻辑按规则把这 10 个运行移到 `_api_failed/` 保留，并用同样的种子从头重跑。
+  - 被移走的运行里有 408 个候选可以用来诊断：PartEvo 的无效率是 TSP 52%、CVRP 63%，同协议下 EoH 只有 9% 和 14%。失败主要来自 harness 接口：CVRP 模板把 `rest_capacity` 标成 ndarray，实际传的是 int；顶层 import 被丢弃；白名单外的库（scipy、sklearn 等）。这些修复会改动参与哈希的文件，要等本次运行结束后另开协议版本，不在本次运行中途修改。

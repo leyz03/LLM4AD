@@ -17,6 +17,7 @@ os.environ['LLM4AD_MINIMAL_IMPORTS'] = '1'
 from llm4ad.base import LLM
 from llm4ad.method.partevo import PartEvo
 from llm4ad.method.partevo.clustermanager import ClusterManager
+from llm4ad.method.hypoevo.runtime import BudgetedLLM
 from evaluation import RoutingEvaluation
 
 EVOLUTION_OPERATORS = ('re', 'se', 'cn', 'lge')
@@ -88,6 +89,26 @@ def test_offspring_enter_niches_and_cn_gets_external_parent(operators):
 
     cn = [f for f in funcs if f.operator == 'cn']
     assert all(len(f.parents) >= 2 for f in cn), 'cn ran without a helper from another niche'
+
+
+class FailingLLM(LLM):
+    def __init__(self):
+        super().__init__(do_auto_trim=False)
+
+    def draw_sample(self, prompt='', *args, **kwargs):
+        raise ConnectionError('provider down')
+
+
+def test_llm_interrupt_during_init_terminates(tmp_path):
+    task = RoutingEvaluation(task='tsp', size=20, instances=4, seed=7, timeout=20)
+    llm = BudgetedLLM(FailingLLM(), 150, tmp_path / 'trace.jsonl')
+    method = PartEvo(llm=llm, evaluation=task, profiler=Recorder(), max_sample_nums=150,
+                     max_generations=None, pop_size=8, partition_number=2)
+    worker = threading.Thread(target=method.run, daemon=True)
+    worker.start()
+    worker.join(timeout=60)
+    assert not worker.is_alive(), 'PartEvo kept respawning init threads after BudgetExhausted'
+    assert llm.stop_reason == 'api_error'
 
 
 def test_unknown_operator_rejected():
