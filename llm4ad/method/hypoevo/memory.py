@@ -2,6 +2,10 @@
 
 Observed paired improvements are evidence about a change, not causal proof of
 the LLM's proposed mechanism. Invalid children are retained as failure events.
+An improvement is recalled as experience only when it passes the gate: an
+exact one-sided Wilcoxon signed-rank test, on per-instance relative gains
+minus a minimum-gain margin, below alpha. Every attempt, gated or not, stays
+in the ledger.
 """
 from __future__ import annotations
 
@@ -11,6 +15,7 @@ import math
 from collections import deque
 from dataclasses import asdict, dataclass
 from pathlib import Path
+from statistics import median
 
 
 @dataclass(frozen=True)
@@ -35,7 +40,39 @@ class Hypothesis:
         return cls(**{k: value[k].strip() for k in names})
 
 
-def paired_evidence(parent, child, tolerance=1e-9):
+def wilcoxon_greater_p(diffs, tolerance=1e-12):
+    """Exact one-sided Wilcoxon signed-rank p that diffs are shifted above zero.
+
+    Zeros are dropped and tied |diff| share their average rank; the null
+    distribution conditions on those ranks, so ties are handled exactly.
+    """
+    d = [x for x in diffs if abs(x) > tolerance]
+    if not d:
+        return 1.0
+    order = sorted(range(len(d)), key=lambda i: abs(d[i]))
+    ranks = [0] * len(d)  # doubled ranks keep average ranks integral
+    i = 0
+    while i < len(order):
+        j = i
+        while j + 1 < len(order) and abs(d[order[j + 1]]) == abs(d[order[i]]):
+            j += 1
+        for k in range(i, j + 1):
+            ranks[order[k]] = i + j + 2
+        i = j + 1
+    observed = sum(r for r, x in zip(ranks, d) if x > 0)
+    counts = [1] + [0] * sum(ranks)  # counts[s]: sign patterns with doubled W+ = s
+    for r in ranks:
+        for total in range(len(counts) - 1 - r, -1, -1):
+            counts[total + r] += counts[total]
+    return sum(counts[observed:]) / 2 ** len(d)
+
+
+def hodges_lehmann(values):
+    """Median of Walsh averages: the effect estimate that matches the Wilcoxon test."""
+    return median((values[i] + values[j]) / 2 for i in range(len(values)) for j in range(i, len(values)))
+
+
+def paired_evidence(parent, child, tolerance=1e-9, margin=0.005):
     if child.get('score') is None:
         return {'status': 'invalid_child', 'delta': None, 'instance_deltas': []}
     if parent is None:
@@ -50,16 +87,31 @@ def paired_evidence(parent, child, tolerance=1e-9):
         return {'status': 'insufficient_evidence', 'delta': None, 'instance_deltas': []}
     delta = sum(deltas) / len(deltas)
     status = 'improved' if delta > tolerance else 'regressed' if delta < -tolerance else 'unchanged'
-    return {'status': status, 'delta': delta, 'instance_deltas': deltas,
-            'wins': sum(d > tolerance for d in deltas),
-            'losses': sum(d < -tolerance for d in deltas),
-            'scope': 'paired search instances; mechanism not causally verified'}
+    evidence = {'status': status, 'delta': delta, 'instance_deltas': deltas,
+                'wins': sum(d > tolerance for d in deltas),
+                'losses': sum(d < -tolerance for d in deltas),
+                'scope': 'paired search instances; mechanism not causally verified'}
+    parents = [float(a[k]) for k in sorted(a)]
+    if status == 'improved' and all(parents):
+        # Relative gains keep instances of different cost scales comparable.
+        rel = [d / abs(x) for d, x in zip(deltas, parents)]
+        evidence.update(rel_effect=hodges_lehmann(rel), margin=margin,
+                        p_value=wilcoxon_greater_p([r - margin for r in rel]))
+    return evidence
+
+
+def passes_gate(evidence, alpha=0.05):
+    """Experience = confidence (p < alpha) that the relative gain exceeds the margin."""
+    return evidence['status'] == 'improved' and evidence.get('p_value', 1.0) < alpha
 
 
 class ExperimentMemory:
-    def __init__(self, path: Path, capacity=128):
+    def __init__(self, path: Path, capacity=128, alpha=0.05, min_rel_improvement=0.005):
         if capacity < 1:
             raise ValueError('memory capacity must be positive')
+        if not 0 < alpha <= 1 or min_rel_improvement < 0:
+            raise ValueError('gate needs 0 < alpha <= 1 and min_rel_improvement >= 0')
+        self.alpha, self.min_rel_improvement = alpha, min_rel_improvement
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self.records = deque(maxlen=capacity)
@@ -69,13 +121,15 @@ class ExperimentMemory:
 
     def add(self, *, child_id, parents, operator, hypothesis, child_code, result, error=None):
         parent = parents[0] if parents else None
-        evidence = paired_evidence(parent.result if parent else None, result)
+        evidence = paired_evidence(parent.result if parent else None, result,
+                                   margin=self.min_rel_improvement)
         record = {
             'id': child_id, 'parent_ids': [p.id for p in parents], 'operator': operator,
             'hypothesis': asdict(hypothesis) if hypothesis else None,
             'parent_score': parent.result['score'] if parent else None,
             'child_score': result.get('score'), 'protocol_id': result.get('protocol_id'),
             'evidence': evidence,
+            'validated': passes_gate(evidence, self.alpha),
             'error': error or result.get('error'),
             'metadata': result.get('metadata', {}),
             'hypothesis_test_eligible': bool(hypothesis) and evidence['status'] in
@@ -92,7 +146,8 @@ class ExperimentMemory:
         return record
 
     def retrieve(self, parent_ids=(), operator='', limit=6, include_failures=True):
-        pool = list(self.records)
+        # Ungated improvements stay in the ledger but are not recalled as experience.
+        pool = [r for r in self.records if r['evidence']['status'] != 'improved' or r['validated']]
         if not include_failures:
             pool = [r for r in pool if r['evidence']['status'] not in {'regressed', 'invalid_child'}]
         parent_ids = set(parent_ids)

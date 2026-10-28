@@ -62,4 +62,5 @@ def summary_prompt(task, previous, records):
              'EXPERIMENTS\n' + json.dumps(records, ensure_ascii=False) +
              '\nReturn <summary>at most 250 words with supported observations, regressions, '
              'conditions, record IDs and unresolved conjectures</summary>. Invalid code is an implementation failure, '
-             'not evidence against its proposed algorithmic mechanism.'}]
+             'not evidence against its proposed algorithmic mechanism. Only records with validated=true are '
+             'supported improvements; never call a result significant otherwise, and report p_value as given.'}]

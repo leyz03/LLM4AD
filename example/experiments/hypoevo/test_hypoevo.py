@@ -15,7 +15,8 @@ os.environ['LLM4AD_MINIMAL_IMPORTS'] = '1'
 from llm4ad.base import LLM, SecureEvaluator
 from llm4ad.method.hypoevo import HypoEvo
 from llm4ad.method.hypoevo.hypoevo import validate_program, parse_hypothesis
-from llm4ad.method.hypoevo.memory import ExperimentMemory, Hypothesis, paired_evidence
+from llm4ad.method.hypoevo.memory import (ExperimentMemory, Hypothesis, hodges_lehmann,
+                                          paired_evidence, wilcoxon_greater_p)
 from llm4ad.method.hypoevo.population import Candidate, NichePopulation
 from llm4ad.method.hypoevo.runtime import BudgetedLLM, BudgetExhausted
 from evaluation import RoutingEvaluation
@@ -23,7 +24,7 @@ from run_experiment import FakeLLM, VARIANTS
 
 
 def outcome(values, protocol='fixed'):
-    return {'score': float(np.mean(values)), 'instance_scores': dict(zip('abc', values)),
+    return {'score': float(np.mean(values)), 'instance_scores': dict(zip('abcdefghijklmnop', values)),
             'protocol_id': protocol}
 
 
@@ -60,7 +61,8 @@ def test_real_model_json_transport_formats(wrapper):
 
 def test_failure_memory_survives_retention(tmp_path):
     parent = Candidate(0, 'def f(x): return x\n', 'seed', outcome([-5, -7]))
-    mem = ExperimentMemory(tmp_path / 'trials.jsonl', capacity=2)
+    # Gate disabled: two-instance records cannot reach p < 0.05; this test is about retention.
+    mem = ExperimentMemory(tmp_path / 'trials.jsonl', capacity=2, alpha=1.0, min_rel_improvement=0)
     for i, values in enumerate([[-4, -6], [-8, -9], [-3, -5]], start=1):
         mem.add(child_id=i, parents=[parent], operator='reflection', hypothesis=None,
                 child_code=f'def f(x): return x+{i}\n', result=outcome(values))
@@ -70,6 +72,37 @@ def test_failure_memory_survives_retention(tmp_path):
     assert {x['evidence']['status'] for x in context} == {'improved', 'regressed'}
     assert all(x['evidence']['status'] == 'improved' for x in mem.retrieve(include_failures=False))
     assert 'code_diff' not in context[0]
+
+
+def test_wilcoxon_p_is_exact_and_handles_ties():
+    # TSP hypoevo #33 (11W/5L, sign test p ~ 0.105): small losses give rank sum W- = 29.
+    diffs = [-0.333, -0.215, -0.147, -0.075, -0.013, 0.073, 0.079, 0.133,
+             0.201, 0.253, 0.263, 0.34, 0.655, 0.67, 0.728, 0.738]
+    assert wilcoxon_greater_p(diffs) == pytest.approx(1452 / 2 ** 16)  # about 0.022
+    assert wilcoxon_greater_p([1, 2, 3]) == 1 / 8
+    assert wilcoxon_greater_p([1, 1, -1]) == 0.5  # tied ranks: P(at least two positives)
+    assert wilcoxon_greater_p([0, 0]) == 1.0
+    assert hodges_lehmann([1, 2, 3]) == 2
+
+
+def test_gate_requires_confidence_that_relative_gain_exceeds_margin(tmp_path):
+    parent = Candidate(0, 'def f(x): return x\n', 'seed', outcome([-10.0] * 16))
+    mem = ExperimentMemory(tmp_path / 'trials.jsonl')
+    children = [[-9.0] * 10 + [-11.0] * 6,   # 10W/6L, losses as large as wins: noise
+                [-9.0] * 13 + [-10.5] * 3,   # 13W/3L, +10% gains
+                [-9.999] * 14 + [-10.0] * 2,  # 14W/0L but +0.01% < 0.5% margin
+                [-11.0] * 16,                 # regression: failures are always kept
+                [-9.0] * 10 + [-10.2] * 6]   # 10W/6L, small losses: sign test misses it
+    for i, values in enumerate(children, start=1):
+        mem.add(child_id=i, parents=[parent], operator='reflection', hypothesis=None,
+                child_code=f'def f(x): return x+{i}\n', result=outcome(values))
+    assert [r['evidence']['status'] for r in mem.records] == ['improved'] * 3 + ['regressed', 'improved']
+    assert [r['validated'] for r in mem.records] == [False, True, False, False, True]
+    assert len(mem.path.read_text().splitlines()) == 5  # ledger keeps every attempt
+    assert {r['id'] for r in mem.retrieve([0], 'reflection')} == {2, 4, 5}
+    assert mem.records[2]['evidence']['p_value'] == 1.0
+    assert mem.records[1]['evidence']['rel_effect'] == pytest.approx(0.1)
+    assert 'p_value' not in mem.records[3]['evidence']
 
 
 def test_summary_version_does_not_erase_newer_updates(tmp_path):

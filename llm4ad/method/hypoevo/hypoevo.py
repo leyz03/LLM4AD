@@ -97,7 +97,8 @@ class HypoEvo:
     def __init__(self, llm, evaluation, log_dir, *, max_calls=30, pop_size=16,
                  partitions=4, seed=2024, operators=('reflection', 'summary', 'cross'),
                  hypothesis_enabled=True, memory_enabled=True, include_failures=True,
-                 summary_interval=6, memory_capacity=128, initial_candidate=None):
+                 summary_interval=6, memory_capacity=128, experience_alpha=0.05,
+                 min_rel_improvement=0.005, initial_candidate=None):
         if not operators or set(operators) - {'reflection', 'summary', 'cross'}:
             raise ValueError('unknown or empty operator set')
         if summary_interval < 1:
@@ -110,7 +111,8 @@ class HypoEvo:
         self.evaluation = evaluation
         self.evaluator = SecureEvaluator(evaluation)
         self.population = NichePopulation(pop_size, partitions, seed)
-        self.memory = ExperimentMemory(self.log_dir / 'trials.jsonl', memory_capacity)
+        self.memory = ExperimentMemory(self.log_dir / 'trials.jsonl', memory_capacity,
+                                       experience_alpha, min_rel_improvement)
         self.rng = random.Random(seed)
         self.operators = operators
         self.hypothesis_enabled = hypothesis_enabled

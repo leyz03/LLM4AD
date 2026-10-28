@@ -189,7 +189,8 @@ def run_worker(config, task_name, method, seed, out):
     else:
         options = {'pop_size': config['population_size'], 'partitions': config['partitions'],
                    'seed': seed, 'summary_interval': config['summary_interval'],
-                   'operators': tuple(config['operators']), **VARIANTS[method]}
+                   'operators': tuple(config['operators']), **VARIANTS[method],
+                   **{k: config[k] for k in ('experience_alpha', 'min_rel_improvement') if k in config}}
         search = HypoEvo(llm, train, out, initial_candidate=baseline, **options)
         best = search.run()
         attempts, valid = search.attempts, search.valid
