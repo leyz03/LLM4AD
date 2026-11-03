@@ -228,6 +228,18 @@ def test_invalid_generations_terminate_and_persist(tmp_path):
     assert all(r['evidence']['status'] == 'invalid_child' for r in records)
 
 
+def test_seed_programs_start_population_without_llm_calls(tmp_path):
+    evaluator = RoutingEvaluation('tsp', size=5, instances=1)
+    seeds = [('nearest', evaluator.baseline_program()),
+             ('first', with_body(evaluator, 'return int(unvisited_nodes[0])'))]
+    method = HypoEvo(ReplyLLM(), evaluator, tmp_path, max_calls=1, partitions=1, initial_programs=seeds)
+    method.run()
+    rows = [json.loads(line) for line in (tmp_path / 'candidates.jsonl').read_text().splitlines()]
+    assert [(r['id'], r['operator'], r['calls']) for r in rows[:2]] == [(1, 'seed', 0), (2, 'seed', 0)]
+    assert rows[2]['parent_ids'][0] in (1, 2) and method.llm.calls == 1
+    assert method.attempts == 3 and method.valid == 2  # seeds count like EoH/PartEvo seed programs
+
+
 def test_spawn_timeout(tmp_path):
     evaluator = RoutingEvaluation('tsp', size=5, instances=1, timeout=1)
     result = SecureEvaluator(evaluator).evaluate_program(with_body(evaluator, 'while True:\n    pass'))

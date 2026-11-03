@@ -90,6 +90,29 @@ def test_offspring_enter_niches_and_cn_gets_external_parent(operators):
     cn = [f for f in funcs if f.operator == 'cn']
     assert all(len(f.parents) >= 2 for f in cn), 'cn ran without a helper from another niche'
 
+    # Lineage feeds the evolution-tree viewer: parents precede children, evolved samples carry a niche.
+    assert len({f.sample_num for f in funcs}) == len(funcs), 'parallel init samplers reused a sample id'
+    assert all(p < f.sample_num for f in funcs for p in getattr(f, 'parents', []))
+    assert all(f.niche is not None for f in funcs if f.operator in EVOLUTION_OPERATORS)
+
+
+def test_niche_log_records_partition_and_offspring(tmp_path):
+    import json
+    run_partevo(niche_log_path=str(tmp_path / 'niches.jsonl'))
+    events = [json.loads(l) for l in (tmp_path / 'niches.jsonl').read_text().splitlines()]
+    init, offspring = events[0], events[1:]
+    assert init['event'] == 'cluster_init' and len(init['labels']) == len(init['sample_nums'])
+    sim = np.array(init['similarity'])
+    assert np.allclose(sim, sim.T) and np.allclose(np.diag(sim), 1) and (sim[~np.eye(len(sim), dtype=bool)] < 1).any()
+    assert offspring and all(e['event'] == 'offspring' for e in offspring)
+    members = {c: set(n['members']) for c, n in init['niches'].items()}
+    for e in offspring:
+        # Each offspring is compared with exactly the members present when it arrived.
+        assert {c: set(map(int, d)) for c, d in e['similarity'].items()} == members
+        members = {c: set(n['members']) for c, n in e['niches'].items()}
+        if e['outcome'] == 'entered':
+            assert e['sample_num'] in members[str(e['from_niche'])]
+
 
 class FailingLLM(LLM):
     def __init__(self):
@@ -114,3 +137,29 @@ def test_llm_interrupt_during_init_terminates(tmp_path):
 def test_unknown_operator_rejected():
     with pytest.raises(ValueError, match='cc'):
         ClusterManager(intra_operators=('re', 'se', 'cc', 'lge'))
+
+
+
+CODES = ['def f(x):\n    return x + 1\n',
+         'def f(x):\n    y = x * 2\n    for i in range(3):\n        y += i\n    return y\n',
+         'def f(x):\n    if x > 0:\n        return x\n    return -x\n']
+
+
+def test_codebleu_similarity_is_not_identity():
+    # tree-sitter-python 0.23 made every calc_codebleu call raise, so the AST matrix silently became identity.
+    from codebleu import calc_codebleu
+    r = calc_codebleu([CODES[0]], [CODES[1]], lang='python', weights=(0.25, 0.25, 0.25, 0.25), tokenizer=None)
+    assert 0 < 0.5 * r['syntax_match_score'] + 0.5 * r['dataflow_match_score'] < 1
+
+
+def test_individual_feature_raises_when_codebleu_always_fails(monkeypatch):
+    from llm4ad.base import TextFunctionProgramConverter
+    from llm4ad.method.partevo import clustermanager
+    from llm4ad.method.partevo.base import Evoind
+
+    def broken(*args, **kwargs):
+        raise TypeError('an integer is required')
+    monkeypatch.setattr(clustermanager, 'codebleu_similarity', broken)
+    pop = [Evoind(function=TextFunctionProgramConverter.text_to_function(c)) for c in CODES]
+    with pytest.raises(RuntimeError, match='CodeBLEU failed on all 3 pairs'):
+        clustermanager.individual_feature(pop, feature_type=('ast',))

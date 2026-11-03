@@ -160,3 +160,45 @@ class RoutingEvaluation(Evaluation):
             result = {'score': None, 'instance_scores': scores, 'protocol_id': self.protocol_id,
                       'error': f'{type(exc).__name__}: {exc}'}
         return result if self.detailed else result['score']
+
+
+class TSPSetEvaluation(RoutingEvaluation):
+    """EoH-S's TSP protocol (Liu et al., AAAI 2026): search on 128 clustered instances with 10-200 cities,
+    test on uniform instances with 50-500 cities, each scored by its gap to the LKH tour length.
+    Instances and LKH lengths come from seeds/tsp_eohs.json (built by tsp_eohs_data.py). The step-by-step
+    construction is RoutingEvaluation's TSP one; an instance scores -gap, and the score is the mean."""
+    DATA = Path(__file__).resolve().parent / 'seeds/tsp_eohs.json'
+
+    def __init__(self, split='search', timeout=120, detailed=True):
+        super().__init__(task='tsp', size=3, instances=1, seed=0, timeout=timeout, split=split, detailed=detailed)
+        raw = self.DATA.read_bytes()
+        rows = json.loads(raw)[split]
+        self.data, self.lkh, self.sizes = [], [], []
+        for row in rows:
+            coords = np.array(row['coords'])
+            self.data.append((np.linalg.norm(coords[:, None] - coords[None], axis=-1), None))
+            self.lkh.append(row['lkh'])
+            self.sizes.append(len(coords))
+        config = {'version': 1, 'task': 'tsp_eohs', 'split': split, 'data_sha256': hashlib.sha256(raw).hexdigest()}
+        self.protocol_id = hashlib.sha256(json.dumps(config, sort_keys=True).encode()).hexdigest()
+
+    def evaluate_program(self, program_str, callable_func=None, **kwargs):
+        scores = {}
+        try:
+            code = validate_program(program_str, self.template_program)
+            entry = next(n.name for n in ast.parse(code).body if isinstance(n, ast.FunctionDef))
+            for i, ((distance, _), length) in enumerate(zip(self.data, self.lkh)):
+                np.random.seed(i)
+                random.seed(i)
+                scope = {}
+                exec(code, scope)
+                tour = -self.run_instance(scope[entry], distance, None)
+                scores[f'{self.protocol_id}:{i:03d}'] = -(tour - length) / length
+            gaps = -np.array(list(scores.values()))
+            result = {'score': float(-gaps.mean()), 'instance_scores': scores, 'protocol_id': self.protocol_id,
+                      'gap_by_size': {int(n): float(gaps[np.array(self.sizes) == n].mean()) for n in sorted(set(self.sizes))}
+                      if self.split == 'test' else None}
+        except Exception as exc:
+            result = {'score': None, 'instance_scores': scores, 'protocol_id': self.protocol_id,
+                      'error': f'{type(exc).__name__}: {exc}'}
+        return result if self.detailed else result['score']

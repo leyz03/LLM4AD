@@ -1,0 +1,19 @@
+{
+  "protocol_version": 1,
+  "tasks": ["tsp_eohs"],
+  "methods": ["eoh", "partevo", "hypoevo"],
+  "seeds": [2024, 2025, 2026],
+  "max_calls": 300,
+  "population_size": 16,
+  "partitions": 4,
+  "summary_interval": 6,
+  "operators": ["reflection", "summary", "cross"],
+  "task": {"timeout": 120, "test_timeout": 1200},
+  "seed_population": "seeds/tsp_eohs_init_{seed}.json",
+  "niche_log": true,
+  "llm": {"temperature": 1.0, "max_tokens": 4096, "timeout": 120, "enable_thinking": false},
+  "llm_retries": 3,
+  "worker_timeout": 86400,
+  "diagnostic_checkpoints": [75, 150, 225, 300],
+  "token_checkpoints": [200000, 400000, 800000]
+}

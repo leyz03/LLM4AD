@@ -1,0 +1,20 @@
+{
+  "protocol_version": 2,
+  "tasks": ["mec"],
+  "methods": ["eoh", "partevo"],
+  "seeds": [2024, 2025, 2026],
+  "max_calls": 2000,
+  "max_total_tokens": 300000,
+  "population_size": 16,
+  "partitions": 4,
+  "summary_interval": 6,
+  "operators": ["reflection", "summary", "cross"],
+  "task": {"runs_search": 3, "runs_test": 10, "train_seed": 12024, "test_seed": 22024, "run_seconds": 180},
+  "seed_population": "seeds/mec_task_offloading_2.json",
+  "niche_log": true,
+  "llm": {"temperature": 1.0, "max_tokens": 4096, "timeout": 120, "enable_thinking": false},
+  "llm_retries": 3,
+  "worker_timeout": 86400,
+  "diagnostic_checkpoints": [50, 100, 200],
+  "token_checkpoints": [75000, 150000, 225000, 300000]
+}

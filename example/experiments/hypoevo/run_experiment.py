@@ -11,6 +11,7 @@ import copy
 import hashlib
 import importlib.metadata
 import json
+import math
 import os
 from pathlib import Path
 import random
@@ -29,12 +30,13 @@ sys.path.insert(0, str(HERE))
 os.environ['LLM4AD_MINIMAL_IMPORTS'] = '1'
 
 import numpy as np
-from llm4ad.base import LLM, SecureEvaluator
+from llm4ad.base import LLM, SampleTrimmer, SecureEvaluator
 from llm4ad.method.hypoevo import HypoEvo
 from llm4ad.method.hypoevo.hypoevo import normalized_result
 from llm4ad.method.hypoevo.population import Candidate
 from llm4ad.method.hypoevo.runtime import BudgetedLLM
-from evaluation import RoutingEvaluation
+from evaluation import RoutingEvaluation, TSPSetEvaluation
+from mec import REFERENCE_FILE, MECEvaluation
 
 VARIANTS = {
     'hypoevo': {},
@@ -77,16 +79,23 @@ def load_env(path):
 
 
 class FakeLLM(LLM):
-    """Deterministic varied code for plumbing checks, never research evidence."""
+    """Deterministic varied code for plumbing checks, never research evidence.
+    Reports ~4 characters per token so token budgets can be exercised offline."""
     def __init__(self, task):
         super().__init__(do_auto_trim=False)
         self.task, self.count = task, 0
         self.last_usage = {}
 
     def draw_sample(self, prompt='', *args, **kwargs):
-        self.count += 1
         messages = kwargs.get('messages')
         text = json.dumps(messages) if messages else prompt
+        response = self._respond(prompt, messages, text)
+        self.last_usage = {'prompt_tokens': len(text) // 4, 'completion_tokens': len(response) // 4,
+                           'total_tokens': len(text) // 4 + len(response) // 4}
+        return response
+
+    def _respond(self, prompt, messages, text):
+        self.count += 1
         if messages and 'Summarize empirical' in messages[0]['content']:
             return '<summary>Offline fixture only: paired improvements do not prove a mechanism.</summary>'
         hypothesis = {'observation': 'Code-based conjecture, not a measured failure.',
@@ -98,6 +107,19 @@ class FakeLLM(LLM):
             return h if 'mean_score_increases' in text else '<reflection>Try a distance lookahead term.</reflection>'
         tree = ast.parse(self.task.template_program)
         fn = next(n for n in tree.body if isinstance(n, ast.FunctionDef))
+        if fn.name == 'algo':
+            # MEC: short perturbation searches, distinct in code and score.
+            fn.body = ast.parse(
+                'best = initial_population[0]\nfb = objective_function(best)\n'
+                f'for _ in range({50 + 10 * (self.count % 7)}):\n'
+                f'    x = np.clip(best + np.random.normal(0, {0.02 * (1 + self.count % 5)}, best.shape), '
+                'individual_lower, individual_upper)\n'
+                '    f = objective_function(x)\n    if f < fb:\n        best, fb = x, f\nreturn best').body
+            code = ast.unparse(tree)
+            tags = '<reflection>Offline fixture.</reflection>\n<summary>Offline fixture.</summary>\n'
+            if messages:
+                return tags + h + '\n<concept>Offline test search.</concept>\n```python\n' + code + '\n```'
+            return '{Offline test search.}\n```python\n' + code + '\n```'
         bodies = [
             'return int(unvisited_nodes[np.argmin(distance_matrix[current_node, unvisited_nodes])])',
             'scores = []\nfor n in unvisited_nodes:\n    scores.append(distance_matrix[current_node, n] - 0.2 * distance_matrix[n, 0])\nreturn int(unvisited_nodes[np.argmin(scores)])',
@@ -119,12 +141,15 @@ class BaselineRecorder:
     def __init__(self, baseline, path, llm):
         self.best, self.path, self.llm = baseline, path, llm
         self.attempts = self.valid = 0
+        self.ids = {}  # method sample number -> candidate id, for parent links
 
     def record_parameters(self, *args):
         pass
 
     def register_function(self, func, program='', **kwargs):
         self.attempts += 1
+        if getattr(func, 'sample_num', None) is not None:
+            self.ids[func.sample_num] = self.attempts
         score = func.score
         if score is not None and np.isfinite(score):
             self.valid += 1
@@ -132,9 +157,16 @@ class BaselineRecorder:
                 self.best = Candidate(self.attempts, program, func.algorithm, {'score': float(score)})
         else:
             score = None
+        niche = getattr(func, 'niche', None)
         with self.path.open('a') as f:
-            f.write(json.dumps({'id': self.attempts, 'score': score, 'code': program,
-                                'concept': func.algorithm, 'calls': self.llm.calls,
+            f.write(json.dumps({'id': self.attempts, 'sample_num': getattr(func, 'sample_num', None),
+                                'score': score, 'code': program,
+                                'concept': func.algorithm, 'operator': func.operator,
+                                'parent_ids': [self.ids[p] for p in getattr(func, 'parents', []) if p in self.ids],
+                                'niche': None if niche is None else int(niche),
+                                'reflection': getattr(func, 'reflction', None),
+                                'eval_seconds': getattr(func, 'evaluate_time', None),
+                                'calls': self.llm.calls,
                                 'total_tokens': self.llm.usage.get('total_tokens', 0),
                                 'best_score': self.best.score}) + '\n')
 
@@ -144,6 +176,14 @@ class BaselineRecorder:
 
 def task_for(config, name, split):
     t = config['task']
+    if name == 'tsp_eohs':
+        return TSPSetEvaluation(split, timeout=t['timeout' if split == 'search' else 'test_timeout'])
+    if name == 'mec':
+        seed = t['train_seed' if split == 'search' else 'test_seed']
+        # Scores are -log(q / q_base) against the strongest human baseline from mec_offline.py.
+        reference = json.loads(REFERENCE_FILE.read_text())[split][str(seed)]['q_base']
+        return MECEvaluation(split, seed=seed, runs=t['runs_search' if split == 'search' else 'runs_test'],
+                             reference=reference, run_seconds=t['run_seconds'])
     return RoutingEvaluation(task=name, size=t['size'],
                              instances=t['train_instances' if split == 'search' else 'test_instances'],
                              seed=t['train_seed' if split == 'search' else 'test_seed'],
@@ -169,21 +209,36 @@ def run_worker(config, task_name, method, seed, out):
         delegate = HttpsApi(host=config['endpoint'], model=config['model'],
                             key=os.environ['LLM4AD_API_KEY'], max_retries=config.get('llm_retries', 1),
                             do_auto_trim=False, **config['llm'])
-    llm = BudgetedLLM(delegate, config['max_calls'], out / 'llm_trace.jsonl')
+    llm = BudgetedLLM(delegate, config['max_calls'], out / 'llm_trace.jsonl',
+                      max_total_tokens=config.get('max_total_tokens'))
+    # Seed algorithms every method starts from; scored like any candidate, without LLM calls. They go through
+    # the trimming LLM samples get, so top-level imports are moved into the body (methods rebuild the program
+    # from the template's imports) and imports outside the allowlist are dropped.
+    seeds = []
+    if config.get('seed_population'):
+        for s in json.loads((HERE / config['seed_population'].format(seed=seed)).read_text()):
+            body = SampleTrimmer.trim_preface_of_function(s['code'])
+            seeds.append((s['algorithm'].strip(), str(SampleTrimmer.sample_to_program(body, train.template_program))))
+        seeds = seeds[:config.get('seed_population_limit', len(seeds))]
     if method in BASELINES:
         scalar_task = copy.copy(train)
         scalar_task.detailed = False
         recorder = BaselineRecorder(baseline, out / 'candidates.jsonl', llm)
+        # Seeds count as samples in both methods; add them so the LLM-call cap is what ends the run.
         common = dict(llm=llm, evaluation=scalar_task, profiler=recorder,
-                      max_generations=None, max_sample_nums=config['max_calls'],
+                      max_generations=None, max_sample_nums=config['max_calls'] + len(seeds),
                       pop_size=config['population_size'], num_samplers=1, num_evaluators=1)
         if method == 'eoh':
             from llm4ad.method.eoh import EoH
-            search = EoH(**common)
+            search = EoH(initial_programs=seeds, **common)
         else:
             from llm4ad.method.partevo import PartEvo
+            seed_file = out / 'seed_population.json'
+            dump(seed_file, [{'algorithm': a, 'function': c} for a, c in seeds])
             # PartEvo counts parsed programs only (re/se add LLM calls); BudgetedLLM caps the calls.
-            search = PartEvo(partition_number=config['partitions'], **common)
+            search = PartEvo(partition_number=config['partitions'], local_algo_base=str(seed_file) if seeds else '',
+                             niche_log_path=str(out / 'niches.jsonl') if config.get('niche_log') else None,
+                             **common)
         search.run()
         best, attempts, valid = recorder.best, recorder.attempts, recorder.valid
     else:
@@ -191,8 +246,11 @@ def run_worker(config, task_name, method, seed, out):
                    'seed': seed, 'summary_interval': config['summary_interval'],
                    'operators': tuple(config['operators']), **VARIANTS[method],
                    **{k: config[k] for k in ('experience_alpha', 'min_rel_improvement') if k in config}}
-        search = HypoEvo(llm, train, out, initial_candidate=baseline, **options)
-        best = search.run()
+        # With a seed population HypoEvo starts from the seeds alone, as EoH and PartEvo do; nearest neighbour
+        # stays the fallback winner for all three methods (BaselineRecorder starts from it).
+        search = HypoEvo(llm, train, out, initial_candidate=None if seeds else baseline,
+                         initial_programs=seeds, **options)
+        best = max(search.run(), baseline, key=lambda c: c.score)
         attempts, valid = search.attempts, search.valid
     # Test data is constructed only after search; it never enters prompts or memory.
     test = task_for(config, task_name, 'test')
@@ -201,14 +259,29 @@ def run_worker(config, task_name, method, seed, out):
     base_test = normalized_result(test_evaluator.evaluate_program(base_code))
     (out / 'best.py').write_text(best.code)
     success = llm.stop_reason != 'api_error' and tested['score'] is not None and base_test['score'] is not None
-    status = 'completed' if success and llm.calls == config['max_calls'] else 'incomplete'
+    tokens, token_limit = llm.usage.get('total_tokens', 0), config.get('max_total_tokens')
+    # With a token budget, a run is complete once the tokens ran out; max_calls is only a runaway guard.
+    exhausted = tokens >= token_limit if token_limit else llm.calls == config['max_calls']
+    status = 'completed' if success and exhausted else 'incomplete'
     result = {'status': status, 'protocol_fingerprint': config['fingerprint'],
               'backend': config['backend'], 'task': task_name, 'method': method, 'seed': seed,
               'llm_calls': llm.calls, 'failed_calls': llm.failures, 'usage': llm.usage,
+              'max_total_tokens': token_limit,
+              'token_overrun': max(0, tokens - token_limit) if token_limit else None,
               'stop_reason': llm.stop_reason or 'budget_exhausted', 'attempts': attempts, 'valid': valid,
               'search_score': best.score, 'test': tested, 'baseline_test': base_test,
               'elapsed_seconds': time.monotonic() - started}
-    if success:
+    if success and task_name == 'tsp_eohs':
+        # score is minus the mean gap to LKH over the instances.
+        result['test_gap'] = -tested['score']
+        result['test_gap_by_size'] = tested['gap_by_size']
+        result['baseline_test_gap'] = -base_test['score']
+    elif success and task_name == 'mec':
+        # score = -mean_i log(q_i / q_base,i), so exp(-score) - 1 is the geometric-mean gap to the strongest human baseline.
+        result['test_task_gap'] = math.exp(-tested['score']) - 1
+        result['test_feasible_rate'] = float(np.mean([r['feasible'] for r in tested['runs']]))
+        result['baseline_test_task_gap'] = math.exp(-base_test['score']) - 1
+    elif success:
         result['test_mean_cost'] = -tested['score']
         result['improvement_over_nn_percent'] = 100 * (tested['score'] - base_test['score']) / abs(base_test['score'])
     dump(out / 'result.json', result)
@@ -223,6 +296,7 @@ def source_hash():
     paths += [ROOT / 'llm4ad/tools/llm/llm_api_https.py']
     paths += [ROOT / p for p in ('llm4ad/__init__.py', 'llm4ad/method/__init__.py', 'llm4ad/task/__init__.py')]
     paths += [ROOT / f'llm4ad/task/optimization/{t}_construct/template.py' for t in ('tsp', 'cvrp')]
+    paths += list((HERE / 'seeds').glob('*.json'))
     digest = hashlib.sha256()
     for p in sorted(paths):
         digest.update(str(p.relative_to(ROOT)).encode())
@@ -241,8 +315,10 @@ def main():
     parser.add_argument('--suite', choices=['pilot', 'ablations'], default='pilot')
     parser.add_argument('--methods', nargs='+', choices=[*VARIANTS, *BASELINES])
     parser.add_argument('--seeds', nargs='+', type=int)
-    parser.add_argument('--tasks', nargs='+', choices=['tsp', 'cvrp'])
+    parser.add_argument('--tasks', nargs='+', choices=['tsp', 'cvrp', 'mec', 'tsp_eohs'])
     parser.add_argument('--max-calls', type=int)
+    parser.add_argument('--max-tokens', type=int, dest='max_total_tokens',
+                        help='token budget per run (prompt + completion); max_calls stays as a runaway guard')
     parser.add_argument('--jobs', type=int, default=1,
                         help='concurrent run workers (API rate limits permitting)')
     parser.add_argument('--dotenv', type=Path, default=ROOT / '.env')
@@ -261,7 +337,7 @@ def main():
             raise
     if args.suite == 'ablations':
         config['methods'] = [*VARIANTS, 'eoh']
-    for attr in ('methods', 'seeds', 'tasks', 'max_calls'):
+    for attr in ('methods', 'seeds', 'tasks', 'max_calls', 'max_total_tokens'):
         if getattr(args, attr) is not None:
             config[attr] = getattr(args, attr)
     config['backend'] = 'fake' if args.smoke else 'https'
@@ -269,9 +345,14 @@ def main():
         config['seeds'] = [2024]
         config['max_calls'] = args.max_calls or 12
         config['population_size'], config['partitions'] = 4, 2
-        config['task'].update(size=8, train_instances=3, test_instances=4)
+        if 'mec' in config['tasks']:
+            config['task'].update(runs_search=1, runs_test=1)
+        elif {'tsp', 'cvrp'} & set(config['tasks']):
+            config['task'].update(size=8, train_instances=3, test_instances=4)
+        if config.get('seed_population'):
+            config['seed_population_limit'] = 4
     if (config['max_calls'] < 1 or not 1 <= config['partitions'] <= config['population_size'] or
-            config['task']['train_seed'] == config['task']['test_seed']):
+            config['task'].get('train_seed', 0) == config['task'].get('test_seed', 1)):
         raise ValueError('invalid budget, population, or non-disjoint data seeds')
     if any(m not in VARIANTS and m not in BASELINES for m in config['methods']):
         raise ValueError('unknown method')

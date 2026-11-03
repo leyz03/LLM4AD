@@ -1,0 +1,48 @@
+{
+ "search": {
+  "12024": {
+   "q_base": [
+    1998.5761258318214,
+    4154.271904389839
+   ],
+   "strongest": [
+    "DE_optimized",
+    "DE_optimized"
+   ],
+   "runs": 3,
+   "instance_keys": [
+    0,
+    0
+   ]
+  }
+ },
+ "test": {
+  "22024": {
+   "q_base": [
+    469.71914811908226,
+    3967.5604771002972,
+    5916.169214200512,
+    1137.5336210537243,
+    5257.901874140932,
+    78.08386214572555
+   ],
+   "strongest": [
+    "DE_optimized",
+    "DE_optimized",
+    "DE_optimized",
+    "DE_optimized",
+    "DE_optimized",
+    "DE_optimized"
+   ],
+   "runs": 10,
+   "instance_keys": [
+    0,
+    0,
+    17,
+    0,
+    2,
+    0
+   ]
+  }
+ }
+}

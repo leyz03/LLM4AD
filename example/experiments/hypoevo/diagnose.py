@@ -26,6 +26,10 @@ from llm4ad.method.hypoevo.hypoevo import normalized_result
 HYPO_METHODS = {'hypoevo', 'no_memory', 'no_hypothesis', 'no_failures', 'no_partition',
                 'no_reflection', 'no_summary', 'no_cross'}
 TOKEN_CHECKPOINTS = [100_000, 200_000, 400_000, 700_000]
+ROUTING = {'tsp', 'cvrp'}
+# What "cost" (minus the evaluator score) means per task; lower is better for all.
+COST = {'tsp': 'mean tour length', 'cvrp': 'mean tour length', 'tsp_eohs': 'mean gap to LKH',
+        'mec': 'mean log(q / q_base) against the strongest human baseline'}
 STRONG_WINS = 12  # >=12/16 paired wins: one-sided sign test p≈0.038
 
 
@@ -40,20 +44,24 @@ def sha(code):
     return hashlib.sha256(code.encode()).hexdigest()
 
 
-class OfflineScores:
-    """Cached offline evaluation keyed by (task, split, code hash, timeout).
+def offline_timeout(config, task, split):
+    """Routing tasks scale the test timeout by test/search instance count so every instance gets the
+    search-time budget (PLAN_budget150.md deviation log); other tasks set their own per split."""
+    t = config['task']
+    if task in ROUTING:
+        return t['timeout'] if split == 'search' else t['timeout'] * t['test_instances'] / t['train_instances']
+    return task_for(config, task, split).timeout_seconds
 
-    The test timeout is scaled by test/search instance count so every instance gets
-    the same time budget as during search (PLAN_budget150.md deviation log).
-    """
+
+class OfflineScores:
+    """Cached offline evaluation keyed by (task, split, code hash, timeout)."""
 
     def __init__(self, config, cache_path):
         self.config, self.path = config, Path(cache_path)
-        t = config['task']
-        self.timeouts = {'search': t['timeout'],
-                         'test': t['timeout'] * t['test_instances'] / t['train_instances']}
+        self.timeouts = {(task, split): offline_timeout(config, task, split)
+                         for task in config['tasks'] for split in ('search', 'test')}
         # Entries written before timeouts were recorded used the unscaled task timeout.
-        self.cache = {(r['task'], r['split'], r['sha'], r.get('timeout', t['timeout'])): r['result']
+        self.cache = {(r['task'], r['split'], r['sha'], r.get('timeout', config['task'].get('timeout'))): r['result']
                       for r in read_jsonl(self.path)}
         self.evaluators, self.lock = {}, threading.Lock()
 
@@ -61,12 +69,12 @@ class OfflineScores:
         with self.lock:
             if (task, split) not in self.evaluators:
                 evaluation = task_for(self.config, task, split)
-                evaluation.timeout_seconds = self.timeouts[split]
+                evaluation.timeout_seconds = self.timeouts[task, split]
                 self.evaluators[task, split] = SecureEvaluator(evaluation)
             return self.evaluators[task, split]
 
     def key(self, task, split, code):
-        return task, split, sha(code), self.timeouts[split]
+        return task, split, sha(code), self.timeouts[task, split]
 
     def get(self, task, split, code):
         return self.cache.get(self.key(task, split, code))
@@ -195,7 +203,7 @@ def diagnose_run(config, run_dir, task, method, seed, scores):
                         'tokens_at_budget': max([c['tokens'] or 0 for c in timeline if c['calls'] <= cp],
                                                 default=0)})
     if all(c['tokens'] is not None for c in timeline):
-        for cp in TOKEN_CHECKPOINTS:
+        for cp in config.get('token_checkpoints', TOKEN_CHECKPOINTS):
             reached = (row['total_tokens'] or 0) >= cp
             w = best_until(seed_cand, timeline, 'tokens', cp)
             anytime.append({'task': task, 'method': method, 'seed': seed, 'axis': 'tokens', 'budget': cp,
@@ -346,13 +354,14 @@ def write_csv(path, rows):
 def report(config, runs, anytime, trials, out):
     tasks, methods = config['tasks'], config['methods']
     L = ['# Budget-scaling diagnostics', '',
-         f"Backend `{config['backend']}`; {config['max_calls']} calls/run; seeds {config['seeds']}. "
-         'Costs are mean tour length (lower is better), mean ± sd over seeds. Test scores are computed '
-         'offline after search and were never visible to search.', '']
-    t = config['task']
-    L += [f"Offline test timeout: {t['timeout'] * t['test_instances'] / t['train_instances']:g}s for "
-          f"{t['test_instances']} instances (search: {t['timeout']}s for {t['train_instances']}). "
-          f"Search-valid candidates that still fail on test: {sum(r['test_eval_failures'] for r in runs)}.", '']
+         f"Backend `{config['backend']}`; {config['max_calls']} calls/run"
+         + (f", {config['max_total_tokens']:,} tokens/run" if config.get('max_total_tokens') else '')
+         + f"; seeds {config['seeds']}. Cost (lower is better), mean ± sd over seeds: "
+         + '; '.join(f'{t}: {COST[t]}' for t in tasks) + '. NN is the task baseline program. '
+         'Test scores are computed offline after search and were never visible to search.', '']
+    L += ['Offline timeouts: ' + '; '.join(f'{t} search {offline_timeout(config, t, "search"):g}s, '
+                                         f'test {offline_timeout(config, t, "test"):g}s' for t in tasks)
+          + f". Search-valid candidates that still fail on test: {sum(r['test_eval_failures'] for r in runs)}.", '']
     for r in runs:
         if r.get('source'):
             L += [f"Cell {r['task']}/{r['method']}/{r['seed']} uses run `{r['source']}` "
@@ -381,12 +390,12 @@ def report(config, runs, anytime, trials, out):
                  and r['final_test_cost'] is not None and ref.get(r['seed']) is not None]
             L.append(f'| {t} | {m} | {agg(d)} | {sum(x < 0 for x in d)}/{len(d)} |')
     L += ['', '## D1b Token-matched test cost (runs that reached the token budget)', '',
-          '| Task | Method | ' + ' | '.join(f'{c // 1000}k' for c in TOKEN_CHECKPOINTS) + ' |',
-          '|---|---|' + '---:|' * len(TOKEN_CHECKPOINTS)]
+          '| Task | Method | ' + ' | '.join(f'{c // 1000}k' for c in config.get('token_checkpoints', TOKEN_CHECKPOINTS)) + ' |',
+          '|---|---|' + '---:|' * len(config.get('token_checkpoints', TOKEN_CHECKPOINTS))]
     for t in tasks:
         for m in methods:
             cells = []
-            for cp in TOKEN_CHECKPOINTS:
+            for cp in config.get('token_checkpoints', TOKEN_CHECKPOINTS):
                 xs = [a for a in anytime if a['task'] == t and a['method'] == m and a['axis'] == 'tokens'
                       and a['budget'] == cp and a['reached']]
                 cells.append(f"{agg([a['test_cost'] for a in xs])} [n={len(xs)}]" if xs else '—')
