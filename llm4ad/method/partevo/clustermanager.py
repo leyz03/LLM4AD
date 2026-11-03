@@ -35,7 +35,7 @@ from .clusterunit import ClusterUnit
 from .externalArchive import ExternalArchive
 from llm4ad.base import Function
 from .base import Evoind
-from codebleu import calc_codebleu
+from .nichelog import NicheLogger, codebleu_similarity
 from sklearn.decomposition import PCA
 from sklearn.preprocessing import StandardScaler
 from sklearn.cluster import KMeans
@@ -106,21 +106,28 @@ def individual_feature(population: List[Evoind],
     if 'ast' in feature_type:
         AST = np.zeros((population_size, population_size))
         codes = [ind.function.to_code_without_docstring() for ind in population]
+        failures, last_error = 0, None
         for i in range(population_size):
             for j in range(i, population_size):
                 if i == j:
                     score = 1.0
                 else:
                     try:
-                        cal_result = calc_codebleu([codes[i]], [codes[j]], lang='python',
-                                                   weights=(0.25, 0.25, 0.25, 0.25), tokenizer=None)
                         # Hybrid score of syntax match and dataflow match
-                        score = 0.5 * cal_result['syntax_match_score'] + 0.5 * cal_result['dataflow_match_score']
-                    except Exception:
+                        score = codebleu_similarity(codes[i], codes[j])
+                    except Exception as e:
+                        failures, last_error = failures + 1, e
                         score = 0.0
 
                 AST[i, j] = score
                 AST[j, i] = score
+
+        # A silent all-zero matrix degrades clustering to score rank, so every pair failing is fatal.
+        pairs = population_size * (population_size - 1) // 2
+        if pairs and failures == pairs:
+            raise RuntimeError(f'CodeBLEU failed on all {pairs} pairs') from last_error
+        if failures:
+            print(f'[Feature Extraction] CodeBLEU failed on {failures}/{pairs} pairs')
 
         # Add AST as one of the used features
         for i in range(population_size):
@@ -207,6 +214,7 @@ class ClusterManager:
 
                  bert_model_path: str = None,
                  debug_flag: bool = False,
+                 niche_log_path: str = None,
                  ):
         """
         Initialize the Cluster Manager.
@@ -216,7 +224,9 @@ class ClusterManager:
             n_clusters: Number of niches/clusters to maintain.
             intra_operators: List of available evolutionary operators.
             use_resource_tilt: If True, high-performing clusters get more sampling opportunities.
+            niche_log_path: If set, append similarity/partition events there (see nichelog.py).
         """
+        self.niche_logger = NicheLogger(niche_log_path) if niche_log_path else None
 
         self.debug_flag = debug_flag
         self.pop_size = pop_size
@@ -325,6 +335,8 @@ class ClusterManager:
         self._update_global_best(temp_evo_pop)
 
         self.is_initialized = True
+        if self.niche_logger:
+            self.niche_logger.cluster_init(valid_funcs, labels, self.cluster_units, self.feature_type)
         print("🎉 [Manager] Clustering Finished. System Online. 👍")
 
     def _calculate_selection_probs(self) -> Tuple[List[int], List[float]]:
@@ -423,7 +435,15 @@ class ClusterManager:
         with self._lock:
             if offspring.score is None:
                 return
+            log = self.niche_logger if self.is_initialized else None
+            similarity = log.similarities(offspring, self.cluster_units) if log else None
+            outcome = self._register(offspring, from_which_cluster)
+            if log:
+                log.offspring(offspring, from_which_cluster, outcome, similarity, self.cluster_units)
 
+    def _register(self, offspring: Function, from_which_cluster: int = None) -> str:
+        """Returns what happened to the offspring, for the niche log."""
+        with self._lock:
             try:
                 # --- Deduplication & Rejuvenation Logic ---
                 is_duplicate_or_neutral = False
@@ -443,11 +463,11 @@ class ClusterManager:
                             is_duplicate_or_neutral = True
                             break
                         else:
-                            return  # Drop inferior duplicates
+                            return 'dropped_duplicate'  # Drop inferior duplicates
 
                 if is_duplicate_or_neutral:
                     self._update_global_best([Evoind(offspring)])
-                    return
+                    return 'replaced_duplicate'
 
                 if self.global_best_ind is None or offspring.score > self.global_best_ind.score:
                     self.global_best_ind = offspring
@@ -456,21 +476,27 @@ class ClusterManager:
 
                 # Route to specific ClusterUnit (Niche) if applicable
                 target_id = from_which_cluster
+                outcome = 'not_routed'
                 if self.is_initialized and target_id is not None and target_id in self.cluster_units:
                     evo_offspring = Evoind(function=offspring, cluster_id=target_id)
                     if hasattr(offspring, 'reflection'):
                         evo_offspring.set_reflection(offspring.reflection)
-                    self.cluster_units[target_id].register_individual(evo_offspring)
+                    unit = self.cluster_units[target_id]
+                    if not unit.register_individual(evo_offspring):
+                        outcome = 'rejected_by_niche'
+                    else:  # admitted, but size control may drop it at once
+                        outcome = 'entered' if any(ind is evo_offspring for ind in unit.population) else 'truncated'
 
                 self.external_archive.register(offspring)
 
                 if len(self.next_pop) >= self.pop_size:
                     self._manager_pop_management()
+                return outcome
 
             except Exception as e:
                 print(f"🚨 [Manager] Error in register_offspring: {e}")
                 traceback.print_exc()
-                return
+                return 'error'
 
     def _manager_pop_management(self):
         """

@@ -28,8 +28,8 @@ from __future__ import annotations
 import concurrent.futures
 import time
 import traceback
-from threading import Thread
-from typing import Optional, Literal
+from threading import Thread, Lock
+from typing import Optional, Literal, Sequence, Tuple
 
 from .population import Population
 from .profiler import EoHProfiler
@@ -56,6 +56,7 @@ class EoH:
                  num_samplers: int = 1,
                  num_evaluators: int = 1,
                  *,
+                 initial_programs: Sequence[Tuple[str, str]] = (),
                  resume_mode: bool = False,
                  debug_mode: bool = False,
                  multi_thread_or_process_eval: Literal['thread', 'process'] = 'thread',
@@ -74,6 +75,8 @@ class EoH:
             use_e2_operator : if use e2 operator.
             use_m1_operator : if use m1 operator.
             use_m2_operator : if use m2 operator.
+            initial_programs: (thought, code) seed algorithms evaluated and registered before LLM initialization;
+                              they count toward max_sample_nums like sampled programs.
             resume_mode     : in resume_mode, randsample will not evaluate the template_program, and will skip the init process. TODO: More detailed usage.
             debug_mode      : if set to True, we will print detailed information.
             multi_thread_or_process_eval: use 'concurrent.futures.ThreadPoolExecutor' or 'concurrent.futures.ProcessPoolExecutor' for the usage of
@@ -92,6 +95,7 @@ class EoH:
         self._use_e2_operator = use_e2_operator
         self._use_m1_operator = use_m1_operator
         self._use_m2_operator = use_m2_operator
+        self._initial_programs = list(initial_programs)
 
         # samplers and evaluators
         self._num_samplers = num_samplers
@@ -117,6 +121,7 @@ class EoH:
 
         # statistics
         self._tot_sample_nums = 0
+        self._sample_num_lock = Lock()  # samplers run in parallel threads; ids must stay unique
 
         # reset _initial_sample_nums_max
         self._initial_sample_nums_max = min(
@@ -166,7 +171,7 @@ class EoH:
                 print(f'Warning: population size {self._pop_size} '
                       f'is not suitable, please reset it to 5.')
 
-    def _sample_evaluate_register(self, prompt):
+    def _sample_evaluate_register(self, prompt, operator=None, parents=()):
         """Perform following steps:
         1. Sample an algorithm using the given prompt.
         2. Evaluate it by submitting to the process/thread pool, and get the results.
@@ -189,12 +194,17 @@ class EoH:
         # Count every program that reached evaluation, even when profiling is
         # disabled.  Otherwise max_sample_nums never terminates a profiler-free
         # run and the stated evaluation budget is not meaningful.
-        self._tot_sample_nums += 1
+        with self._sample_num_lock:
+            self._tot_sample_nums += 1
+            func.sample_num = self._tot_sample_nums
         # register to profiler
         func.score = score
         func.evaluate_time = eval_time
         func.algorithm = thought
         func.sample_time = sample_time
+        # lineage for evolution-tree logs; parents restored by resume carry no sample_num
+        func.operator = operator
+        func.parents = [p.sample_num for p in parents if hasattr(p, 'sample_num')]
         if self._profiler is not None:
             self._profiler.register_function(func, program=str(program))
             if isinstance(self._profiler, EoHProfiler):
@@ -202,6 +212,21 @@ class EoH:
 
         # register to the population
         self._population.register_function(func)
+
+    def _register_initial_programs(self):
+        for thought, code in self._initial_programs:
+            func = TextFunctionProgramConverter.text_to_function(code)
+            program = TextFunctionProgramConverter.function_to_program(func, self._template_program)
+            score, eval_time = self._evaluation_executor.submit(
+                self._evaluator.evaluate_program_record_time, program).result()
+            with self._sample_num_lock:
+                self._tot_sample_nums += 1
+                func.sample_num = self._tot_sample_nums
+            func.score, func.evaluate_time, func.algorithm, func.sample_time = score, eval_time, thought, None
+            func.operator, func.parents = 'seed', []
+            if self._profiler is not None:
+                self._profiler.register_function(func, program=str(program))
+            self._population.register_function(func)
 
     def _continue_loop(self) -> bool:
         if self._max_generations is None and self._max_sample_nums is None:
@@ -222,7 +247,7 @@ class EoH:
                 prompt = EoHPrompt.get_prompt_e1(self._task_description_str, indivs, self._function_to_evolve)
                 if self._debug_mode:
                     print(f'E1 Prompt: {prompt}')
-                self._sample_evaluate_register(prompt)
+                self._sample_evaluate_register(prompt, 'e1', indivs)
                 if not self._continue_loop():
                     break
 
@@ -232,7 +257,7 @@ class EoH:
                     prompt = EoHPrompt.get_prompt_e2(self._task_description_str, indivs, self._function_to_evolve)
                     if self._debug_mode:
                         print(f'E2 Prompt: {prompt}')
-                    self._sample_evaluate_register(prompt)
+                    self._sample_evaluate_register(prompt, 'e2', indivs)
                     if not self._continue_loop():
                         break
 
@@ -242,7 +267,7 @@ class EoH:
                     prompt = EoHPrompt.get_prompt_m1(self._task_description_str, indiv, self._function_to_evolve)
                     if self._debug_mode:
                         print(f'M1 Prompt: {prompt}')
-                    self._sample_evaluate_register(prompt)
+                    self._sample_evaluate_register(prompt, 'm1', [indiv])
                     if not self._continue_loop():
                         break
 
@@ -252,7 +277,7 @@ class EoH:
                     prompt = EoHPrompt.get_prompt_m2(self._task_description_str, indiv, self._function_to_evolve)
                     if self._debug_mode:
                         print(f'M2 Prompt: {prompt}')
-                    self._sample_evaluate_register(prompt)
+                    self._sample_evaluate_register(prompt, 'm2', [indiv])
                     if not self._continue_loop():
                         break
             except KeyboardInterrupt:
@@ -277,7 +302,7 @@ class EoH:
             try:
                 # get a new func using i1
                 prompt = EoHPrompt.get_prompt_i1(self._task_description_str, self._function_to_evolve)
-                self._sample_evaluate_register(prompt)
+                self._sample_evaluate_register(prompt, 'i1')
                 if self._tot_sample_nums >= self._initial_sample_nums_max:
                     # print(f'Warning: Initialization not accomplished in {self._initial_sample_nums_max} samples !!!')
                     print(
@@ -309,6 +334,7 @@ class EoH:
     def run(self):
         if not self._resume_mode:
             # do initialization
+            self._register_initial_programs()
             self._multi_threaded_sampling(self._iteratively_init_population)
             self._population.survival()
             # terminate searching if

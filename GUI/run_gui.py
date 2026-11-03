@@ -42,6 +42,7 @@ import json
 import webbrowser
 import multiprocessing
 from llm4ad.gui import main_gui
+from evotree.panel import EvoTreePanel
 import threading
 import ttkbootstrap as ttk
 import subprocess
@@ -362,6 +363,7 @@ def on_plot_button_click():
         thread1.start()
 
         log_dir = profiler_para['log_dir']
+        tree_panel.watch(log_dir)
 
         plot_button['state'] = tk.DISABLED
         stop_button['state'] = tk.NORMAL
@@ -666,7 +668,10 @@ if __name__ == '__main__':
     root.geometry("1500x900")
     root.protocol("WM_DELETE_WINDOW", exit_run)
 
-    root.iconbitmap('./image/icon.ico')
+    try:
+        root.iconbitmap('./image/icon.ico')
+    except tk.TclError:
+        pass  # .ico window icons are Windows-only; Linux/macOS Tk rejects them
 
     style = tkttk.Style()
     style.configure("TLabelframe.Label", font=('Helvetica', 15))
@@ -802,8 +807,12 @@ if __name__ == '__main__':
     code_frame = ttk.Frame(right_frame)
     code_frame.grid(row=0, column=1, sticky='ns', padx=5, pady=5)
 
-    plot_frame = tk.Frame(right_frame, bg='white')
-    plot_frame.grid(row=1, column=0, columnspan=2, sticky='nsew', padx=5, pady=5)
+    result_tabs = ttk.Notebook(right_frame)
+    result_tabs.grid(row=1, column=0, columnspan=2, sticky='nsew', padx=5, pady=5)
+    plot_frame = tk.Frame(result_tabs, bg='white')
+    result_tabs.add(plot_frame, text='Convergence')
+    tree_panel = EvoTreePanel(result_tabs)
+    result_tabs.add(tree_panel, text='Evolution tree')
 
     right_frame.grid_rowconfigure(0, weight=400)
     right_frame.grid_rowconfigure(1, weight=2500)

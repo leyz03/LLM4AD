@@ -98,7 +98,7 @@ class HypoEvo:
                  partitions=4, seed=2024, operators=('reflection', 'summary', 'cross'),
                  hypothesis_enabled=True, memory_enabled=True, include_failures=True,
                  summary_interval=6, memory_capacity=128, experience_alpha=0.05,
-                 min_rel_improvement=0.005, initial_candidate=None):
+                 min_rel_improvement=0.005, initial_candidate=None, initial_programs=()):
         if not operators or set(operators) - {'reflection', 'summary', 'cross'}:
             raise ValueError('unknown or empty operator set')
         if summary_interval < 1:
@@ -120,6 +120,9 @@ class HypoEvo:
         self.include_failures = include_failures
         self.summary_interval = summary_interval
         self.initial_candidate = initial_candidate
+        # (concept, code) seeds evaluated and logged before search, without LLM calls; they take ids 1..n
+        # and count as attempts, like EoH's and PartEvo's seed programs.
+        self.initial_programs = list(initial_programs)
         self.attempts = self.valid = 0
 
     def _summary(self, parents):
@@ -212,6 +215,27 @@ class HypoEvo:
             child = Candidate(child_id, code, concept, result)
             retained = self.population.register(child)
             niche = child.niche
+        self._log(child_id, operator, parents, code, concept, result, retained, niche, evidence,
+                  self.memory.summary_version if summary else None, calls_before, tokens_before, eval_seconds)
+
+    def _register_initial_programs(self):
+        for concept, code in self.initial_programs:
+            self.attempts += 1
+            code = validate_program(code, self.evaluation.template_program)
+            started = time.monotonic()
+            result = normalized_result(self.evaluator.evaluate_program(code))
+            eval_seconds = time.monotonic() - started
+            retained, niche = False, None
+            if result['score'] is not None:
+                self.valid += 1
+                seed = Candidate(self.attempts, code, concept, result)
+                retained = self.population.register(seed)
+                niche = seed.niche
+            self._log(self.attempts, 'seed', [], code, concept, result, retained, niche, [], None,
+                      self.llm.calls, self.llm.usage.get('total_tokens', 0), eval_seconds)
+
+    def _log(self, child_id, operator, parents, code, concept, result, retained, niche, evidence,
+             summary_version_used, calls_before, tokens_before, eval_seconds):
         # Diagnostic fields are observational only; they never feed back into search.
         with (self.log_dir / 'candidates.jsonl').open('a', encoding='utf-8') as f:
             f.write(json.dumps({'id': child_id, 'operator': operator, 'parent_ids': [p.id for p in parents],
@@ -220,7 +244,7 @@ class HypoEvo:
                                 'code': code, 'concept': concept, 'result': result,
                                 'retained': retained, 'niche': niche,
                                 'evidence_ids': [r['id'] for r in evidence],
-                                'summary_version_used': self.memory.summary_version if summary else None,
+                                'summary_version_used': summary_version_used,
                                 'calls_before': calls_before, 'calls': self.llm.calls,
                                 'step_tokens': self.llm.usage.get('total_tokens', 0) - tokens_before,
                                 'total_tokens': self.llm.usage.get('total_tokens', 0),
@@ -237,7 +261,8 @@ class HypoEvo:
     def run(self):
         if self.initial_candidate is not None:
             self.population.register(self.initial_candidate)
-        else:
+        self._register_initial_programs()
+        if not self.population.members:
             code = validate_program(self.evaluation.template_program, self.evaluation.template_program)
             result = normalized_result(self.evaluator.evaluate_program(code))
             if result['score'] is not None:

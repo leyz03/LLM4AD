@@ -1,0 +1,814 @@
+<title>LLM4AD 演化树</title>
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=IBM+Plex+Sans:wght@400;500;600&display=swap">
+<style>
+/* Layout: run bar on top; graph bench (tree + trend strip) on the left, specimen card for the picked program on the right. */
+:root {
+  --bg: #f3f5f8;
+  --surface: #ffffff;
+  --surface-2: #eceff4;
+  --ink: #10151c;
+  --ink-2: #465163;
+  --muted: #7a8494;
+  --line: #dde2e9;
+  --edge: #b5bdc9;
+  --path: #b9580a;          /* best path: the lineage that produced the current best */
+  --seq-lo: #86b6ef;        /* worst valid score */
+  --seq-hi: #0d366b;        /* best valid score */
+  --s1: #2a78d6; --s2: #eb6834; --s3: #1baf7a; --s4: #eda100;
+  --s5: #e87ba4; --s6: #008300; --s7: #4a3aa7; --s8: #e34948;
+  --good: #006300; --bad: #c03030;
+  --add-bg: rgba(12,163,12,.12); --del-bg: rgba(208,59,59,.12);
+  --font-ui: "IBM Plex Sans", "PingFang SC", "Hiragino Sans GB", "Noto Sans CJK SC", "Microsoft YaHei", system-ui, sans-serif;
+  --font-mono: "IBM Plex Mono", ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace;
+  --r: 6px;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --bg: #0d1015; --surface: #151920; --surface-2: #1c212a;
+    --ink: #eef1f5; --ink-2: #b2bac6; --muted: #7c8696; --line: #262c36; --edge: #48515f;
+    --path: #f0a04b; --seq-lo: #1c5cab; --seq-hi: #cde2fb;
+    --s1: #3987e5; --s2: #d95926; --s3: #199e70; --s4: #c98500;
+    --s5: #d55181; --s6: #008300; --s7: #9085e9; --s8: #e66767;
+    --good: #2fbf2f; --bad: #ec7272;
+    --add-bg: rgba(12,163,12,.2); --del-bg: rgba(208,59,59,.22);
+    color-scheme: dark;
+  }
+}
+:root[data-theme="dark"] {
+  --bg: #0d1015; --surface: #151920; --surface-2: #1c212a;
+  --ink: #eef1f5; --ink-2: #b2bac6; --muted: #7c8696; --line: #262c36; --edge: #48515f;
+  --path: #f0a04b; --seq-lo: #1c5cab; --seq-hi: #cde2fb;
+  --s1: #3987e5; --s2: #d95926; --s3: #199e70; --s4: #c98500;
+  --s5: #d55181; --s6: #008300; --s7: #9085e9; --s8: #e66767;
+  --good: #2fbf2f; --bad: #ec7272;
+  --add-bg: rgba(12,163,12,.2); --del-bg: rgba(208,59,59,.22);
+  color-scheme: dark;
+}
+
+* { box-sizing: border-box; }
+html, body { background: var(--bg); color: var(--ink); }
+body { font: 14px/1.5 var(--font-ui); margin: 0; }
+.wrap { padding-inline: 16px; padding-block: 16px 32px; max-width: 1520px; margin: 0 auto; display: grid; gap: 14px; }
+h1, h2, h3 { margin: 0; text-wrap: balance; }
+button, select, input { font: inherit; color: inherit; }
+:focus-visible { outline: 2px solid var(--s1); outline-offset: 2px; }
+.mono { font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
+
+/* run bar */
+.runbar { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 16px; }
+.runbar h1 { font-size: 18px; font-weight: 600; letter-spacing: .01em; }
+.runbar h1 span { color: var(--muted); font-weight: 400; }
+.runpick { display: flex; align-items: center; gap: 8px; min-width: 0; flex: 1 1 260px; }
+.runpick label { color: var(--ink-2); font-size: 13px; white-space: nowrap; }
+.runpick select { min-width: 0; max-width: 100%; flex: 0 1 auto; padding: 5px 8px; border: 1px solid var(--line); border-radius: var(--r); background: var(--surface); font-family: var(--font-mono); font-size: 13px; }
+.live { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: var(--ink-2); }
+.live::before { content: ""; width: 8px; height: 8px; border-radius: 50%; background: var(--good); }
+.live.stale::before { background: var(--muted); }
+
+/* summary strip */
+.summary { display: flex; flex-wrap: wrap; gap: 8px 28px; padding: 12px 16px; background: var(--surface); border: 1px solid var(--line); border-radius: var(--r); }
+.stat { display: grid; gap: 1px; min-width: 0; }
+.stat .k { font-size: 12px; color: var(--muted); letter-spacing: .02em; }
+.stat .v { font-family: var(--font-mono); font-size: 17px; font-weight: 500; font-variant-numeric: tabular-nums; }
+.stat .v small { font-size: 12px; color: var(--ink-2); font-weight: 400; }
+.notice { font-size: 13px; color: var(--ink-2); padding: 8px 12px; border-left: 3px solid var(--s4); background: var(--surface); border-radius: 0 var(--r) var(--r) 0; }
+
+/* workspace */
+.workspace { display: grid; grid-template-columns: minmax(0, 1fr) 380px; gap: 14px; align-items: start; }
+.bench { display: grid; gap: 14px; min-width: 0; }
+.panel { background: var(--surface); border: 1px solid var(--line); border-radius: var(--r); min-width: 0; }
+.toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 14px; padding: 10px 12px; border-bottom: 1px solid var(--line); }
+.seg { display: inline-flex; border: 1px solid var(--line); border-radius: var(--r); overflow: hidden; }
+.seg button { border: 0; background: transparent; padding: 4px 10px; font-size: 13px; cursor: pointer; color: var(--ink-2); }
+.seg button + button { border-left: 1px solid var(--line); }
+.seg button[aria-pressed="true"] { background: var(--ink); color: var(--surface); }
+.tlabel { font-size: 12px; color: var(--muted); }
+.check { display: inline-flex; align-items: center; gap: 6px; font-size: 13px; color: var(--ink-2); cursor: pointer; }
+.btn { border: 1px solid var(--line); background: var(--surface); border-radius: var(--r); padding: 4px 10px; font-size: 13px; cursor: pointer; }
+.btn:hover { background: var(--surface-2); }
+.spacer { flex: 1; }
+.legend { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 12px; padding: 8px 12px; font-size: 12px; color: var(--ink-2); border-bottom: 1px solid var(--line); }
+.legend .sw { display: inline-block; width: 10px; height: 10px; border-radius: 50%; margin-right: 5px; vertical-align: -1px; }
+.legend .ramp { display: inline-block; width: 120px; height: 8px; border-radius: 4px; vertical-align: 0; margin: 0 6px; }
+.legend .ln { display: inline-block; width: 18px; height: 0; border-top: 3px solid var(--path); margin-right: 5px; vertical-align: 3px; }
+.legend .ln.dash { border-top: 1.5px dashed var(--edge); }
+.legend .hollow { display: inline-block; width: 8px; height: 8px; border-radius: 50%; border: 1.5px solid var(--muted); margin-right: 5px; vertical-align: 0; }
+
+.canvas { position: relative; height: 560px; overflow: hidden; touch-action: none; }
+.canvas svg { width: 100%; height: 100%; display: block; cursor: grab; }
+.canvas svg:active { cursor: grabbing; }
+.edge { fill: none; stroke: var(--edge); stroke-width: 1.2; }
+.edge.second { stroke-dasharray: 3 3; opacity: .7; }
+.edge.best { stroke: var(--path); stroke-width: 3; opacity: 1; }
+.edge.lineage { stroke: var(--ink); stroke-width: 2; opacity: 1; }
+.dim .edge:not(.best):not(.lineage) { opacity: .35; }
+.node { cursor: pointer; }
+.node circle { stroke: var(--surface); stroke-width: 1.5; }
+.node.invalid circle { fill: var(--surface); stroke: var(--muted); stroke-width: 1.2; stroke-dasharray: 2 1.5; }
+.node.onpath circle { stroke: var(--path); stroke-width: 2; }
+.node.sel circle { stroke: var(--ink); stroke-width: 2.5; }
+.node .hit { fill: transparent; stroke: none; }
+.nlabel { font: 500 10px var(--font-mono); fill: var(--ink-2); paint-order: stroke; stroke: var(--surface); stroke-width: 3px; pointer-events: none; }
+.nlabel.best { fill: var(--path); font-size: 11px; }
+.rootmark { fill: var(--ink-2); }
+.tip { position: absolute; pointer-events: none; z-index: 5; max-width: 300px; background: var(--ink); color: var(--surface); font-size: 12px; line-height: 1.45; padding: 6px 9px; border-radius: 5px; }
+.tip b { font-family: var(--font-mono); font-weight: 500; }
+
+.listwrap { max-height: 560px; overflow: auto; }
+table { border-collapse: collapse; width: 100%; font-size: 13px; }
+th, td { padding: 5px 10px; text-align: left; border-bottom: 1px solid var(--line); white-space: nowrap; }
+th { position: sticky; top: 0; background: var(--surface); color: var(--muted); font-weight: 500; font-size: 12px; }
+th button { border: 0; background: none; padding: 0; color: inherit; cursor: pointer; font-size: inherit; }
+td.num, th.num { text-align: right; font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
+tbody tr { cursor: pointer; }
+tbody tr:hover { background: var(--surface-2); }
+tbody tr.sel { background: var(--surface-2); box-shadow: inset 3px 0 0 var(--ink); }
+td.concept { white-space: normal; min-width: 220px; color: var(--ink-2); }
+
+.trend-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px 14px; padding: 10px 12px 0; }
+.trend-head h2 { font-size: 14px; font-weight: 600; }
+.trend { position: relative; height: 210px; }
+.trend svg { width: 100%; height: 100%; display: block; }
+.axis text { font: 11px var(--font-mono); fill: var(--muted); }
+.axis line, .axis path { stroke: var(--line); }
+.grid line { stroke: var(--line); }
+.axis-title { font: 11px var(--font-ui); fill: var(--muted); }
+
+/* specimen card */
+.detail { position: sticky; top: calc(env(safe-area-inset-top, 0px) + 12px); max-height: calc(100vh - 24px); overflow: auto; padding: 16px; display: grid; gap: 14px; }
+.d-head { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.d-id { font: 600 20px var(--font-mono); margin-right: 4px; }
+.chip { font: 500 12px var(--font-mono); padding: 1px 7px; border-radius: 10px; background: var(--surface-2); color: var(--ink-2); display: inline-flex; align-items: center; gap: 5px; }
+.chip .sw { width: 8px; height: 8px; border-radius: 50%; }
+.pill { font-size: 12px; padding: 1px 8px; border-radius: 10px; border: 1px solid currentColor; }
+.pill.good { color: var(--good); }
+.pill.bad { color: var(--bad); }
+.pill.best { color: var(--path); }
+.pill.mute { color: var(--muted); }
+.metric { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 12px; }
+.metric .big { font: 500 28px var(--font-mono); font-variant-numeric: tabular-nums; }
+.metric .unit { color: var(--muted); font-size: 12px; }
+.delta { font: 500 13px var(--font-mono); }
+.delta.good { color: var(--good); }
+.delta.bad { color: var(--bad); }
+.kv { display: grid; grid-template-columns: auto 1fr; gap: 3px 12px; font-size: 13px; margin: 0; }
+.kv dt { color: var(--muted); }
+.kv dd { margin: 0; font-family: var(--font-mono); font-variant-numeric: tabular-nums; min-width: 0; }
+.sec { display: grid; gap: 6px; min-width: 0; }
+.sec h3 { font-size: 12px; font-weight: 600; color: var(--muted); letter-spacing: .04em; }
+.sec p { margin: 0; color: var(--ink); font-size: 13px; overflow-wrap: anywhere; }
+.hyp { display: grid; gap: 4px; font-size: 13px; }
+.hyp div b { color: var(--ink-2); font-weight: 500; margin-right: 6px; }
+.links { display: flex; flex-wrap: wrap; gap: 6px; }
+.links button { font: 500 12px var(--font-mono); border: 1px solid var(--line); background: var(--surface); border-radius: 10px; padding: 1px 8px; cursor: pointer; }
+.links button:hover { background: var(--surface-2); }
+.links .none { font-size: 12px; color: var(--muted); }
+.err { font: 12px var(--font-mono); color: var(--bad); background: var(--del-bg); padding: 6px 8px; border-radius: 4px; overflow-wrap: anywhere; }
+.codebar { display: flex; align-items: center; gap: 8px; }
+pre.code { margin: 0; max-height: 420px; overflow: auto; background: var(--surface-2); border-radius: 4px; padding: 8px 0; font: 12px/1.55 var(--font-mono); }
+pre.code .ln { display: block; padding: 0 10px; white-space: pre; }
+pre.code .add { background: var(--add-bg); }
+pre.code .del { background: var(--del-bg); }
+pre.code .gap { color: var(--muted); font-style: italic; }
+.empty { color: var(--muted); font-size: 13px; }
+.fail { padding: 24px; color: var(--ink-2); }
+
+@media (max-width: 980px) {
+  .workspace { grid-template-columns: minmax(0, 1fr); }
+  .detail { position: static; max-height: none; }
+  .canvas { height: 62vh; min-height: 360px; }
+}
+@media (prefers-reduced-motion: reduce) { * { transition: none !important; } }
+</style>
+
+<div class="wrap">
+  <header class="runbar">
+    <h1>演化树 <span>LLM4AD</span></h1>
+    <div class="runpick">
+      <label for="run">运行</label>
+      <select id="run"></select>
+    </div>
+    <span class="live" id="live" hidden>实时</span>
+  </header>
+
+  <section class="summary" id="summary" aria-label="运行概览"></section>
+  <div class="notice" id="notice" hidden></div>
+
+  <div class="workspace">
+    <div class="bench">
+      <section class="panel" aria-label="演化图">
+        <div class="toolbar">
+          <div class="seg" role="group" aria-label="视图">
+            <button type="button" id="view-tree" aria-pressed="true">演化树</button>
+            <button type="button" id="view-list" aria-pressed="false">列表</button>
+          </div>
+          <span class="tlabel">着色</span>
+          <div class="seg" role="group" aria-label="节点着色">
+            <button type="button" data-color="score" aria-pressed="true">得分</button>
+            <button type="button" data-color="niche" aria-pressed="false">生态位</button>
+            <button type="button" data-color="op" aria-pressed="false">算子</button>
+          </div>
+          <label class="check"><input type="checkbox" id="show-invalid" checked> 显示无效节点</label>
+          <span class="spacer"></span>
+          <button type="button" class="btn" id="fit">适应窗口</button>
+          <button type="button" class="btn" id="goto-best">定位最优</button>
+        </div>
+        <div class="legend" id="legend"></div>
+        <div class="canvas" id="canvas">
+          <svg id="tree" role="img" aria-label="演化树"></svg>
+          <div class="tip" id="tip" hidden></div>
+        </div>
+        <div class="listwrap" id="list" hidden></div>
+      </section>
+
+      <section class="panel" aria-label="指标趋势">
+        <div class="trend-head">
+          <h2>指标趋势</h2>
+          <div class="legend" style="border:0;padding:0" id="trend-legend"></div>
+        </div>
+        <div class="trend" id="trend-wrap">
+          <svg id="trend" role="img" aria-label="目前最优随 LLM 调用次数的变化"></svg>
+          <div class="tip" id="trend-tip" hidden></div>
+        </div>
+      </section>
+    </div>
+
+    <aside class="panel detail" id="detail" aria-live="polite"></aside>
+  </div>
+</div>
+
+<script src="https://cdnjs.cloudflare.com/ajax/libs/d3/7.8.5/d3.min.js"></script>
+<script>
+const EMBEDDED = /*EVOTREE_DATA*/null;
+const LIVE = /*EVOTREE_LIVE*/false;
+const POLL_MS = 5000;
+const ROW = 15, COL = 92;
+const CATS = ['--s1', '--s2', '--s3', '--s4', '--s5', '--s6', '--s7', '--s8'];
+const OP_NAMES = {
+  seed: '初始程序', init: '初始化', i1: '初始化', e1: '探索 e1', e2: '探索 e2', m1: '变异 m1', m2: '调参 m2',
+  re: '反思 re', se: '总结 se', cn: '跨生态位 cn', lge: '局部+全局 lge',
+  reflection: '反思', summary: '总结', cross: '交叉',
+};
+const LINEAGE_NOTE = {
+  inferred: '这次运行没有记录父子关系（旧版日志）。图中的父代是从生成提示词里引用的程序推断的，算子名由提示词模板识别。用新版 run_experiment.py 重跑后会直接记录。',
+  none: '这次运行没有父子关系记录（方法没有记录父代，或是旧版日志），所有程序都挂在起点下，只能看时间顺序。',
+};
+
+const $ = (id) => document.getElementById(id);
+// GUI/profiler logs have no LLM call counts; their x axis is the sample order
+const BY_SAMPLE = () => !!(M && M.meta.x === 'samples');
+const store = {
+  get(k, d) { try { const v = localStorage.getItem('evotree.' + k); return v == null ? d : JSON.parse(v); } catch (e) { return d; } },
+  set(k, v) { try { localStorage.setItem('evotree.' + k, JSON.stringify(v)); } catch (e) { /* storage unavailable */ } },
+};
+const esc = (s) => String(s == null ? '' : s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+const css = (name) => getComputedStyle(document.documentElement).getPropertyValue(name).trim();
+const fmtInt = (x) => x == null ? '—' : Math.round(x).toLocaleString('en-US');
+const fmtTok = (x) => x == null ? '—' : x >= 1e6 ? (x / 1e6).toFixed(2) + 'M' : x >= 1e3 ? Math.round(x / 1e3) + 'k' : String(x);
+
+let RUNS = EMBEDDED || [];
+let M = null;                 // model of the shown run
+const ui = {
+  run: store.get('run', null), color: store.get('color', 'score'), showInvalid: store.get('showInvalid', true),
+  view: 'tree', selected: null, sortBy: 'id', zoomed: false,
+};
+let zoom = null, zoomLayer = null, lastSig = '';
+
+/* ---------- model ---------- */
+function buildModel(run) {
+  const meta = run.meta, neg = !!(meta.metric && meta.metric.negate);
+  const nodes = run.nodes.map((n) => Object.assign({}, n, {
+    value: n.score == null ? null : (neg ? -n.score : n.score), kids: [],
+  }));
+  const byId = new Map(nodes.map((n) => [n.id, n]));
+  // EoH can select the same parent twice; draw each parent once
+  nodes.forEach((n) => { n.parents = [...new Set(n.parents || [])].filter((p) => p !== n.id && byId.has(p)); });
+  nodes.forEach((n) => n.parents.forEach((p) => byId.get(p).kids.push(n.id)));
+  const better = (a, b) => neg ? a < b : a > b;
+  const chrono = nodes.slice().sort((a, b) => (a.calls || 0) - (b.calls || 0) || a.id - b.id);
+  let best = null;
+  chrono.forEach((n) => {
+    if (n.value != null && (best == null || better(n.value, best.value))) { n.milestone = true; best = n; }
+    n.bestSoFar = best ? best.value : null;
+  });
+  const valid = nodes.filter((n) => n.value != null).sort((a, b) => better(a.value, b.value) ? -1 : better(b.value, a.value) ? 1 : 0);
+  valid.forEach((n, i) => { n.rank = i + 1; });
+  const pathIds = new Set();
+  for (let n = best; n; n = n.parents.length ? byId.get(n.parents[0]) : null) {
+    if (pathIds.has(n.id)) break;
+    pathIds.add(n.id);
+  }
+  nodes.forEach((n) => {
+    const p = n.parents.length ? byId.get(n.parents[0]) : null;
+    n.delta = p && p.value != null && n.value != null ? n.value - p.value : null;
+    n.improved = n.delta == null ? null : better(n.value, p.value);
+  });
+  const niches = [...new Set(nodes.map((n) => n.niche).filter((x) => x != null && x >= 0))].sort((a, b) => a - b);
+  const ops = [...new Set(chrono.map((n) => n.op).filter((x) => x != null && x !== 'seed'))];
+  return { meta, nodes, byId, best, pathIds, valid, neg, better, niches, ops, chrono,
+           maxCalls: Math.max(1, meta.llm_calls || 0, ...nodes.map((n) => n.calls || 0)) };
+}
+
+function fmtVal(v) {
+  if (v == null) return '—';
+  const a = Math.abs(v);
+  return a >= 1000 ? v.toFixed(0) : a >= 100 ? v.toFixed(1) : a >= 1 ? v.toFixed(3) : v.toPrecision(3);
+}
+function fmtDelta(n) {
+  if (n.delta == null || n.delta === 0) return n.delta === 0 ? '±0' : '';
+  return (n.delta > 0 ? '+' : '−') + fmtVal(Math.abs(n.delta));
+}
+function ancestors(id) {
+  const out = new Set(), stack = [id];
+  while (stack.length) {
+    const n = M.byId.get(stack.pop());
+    if (!n) continue;
+    n.parents.forEach((p) => { if (!out.has(p)) { out.add(p); stack.push(p); } });
+  }
+  return out;
+}
+
+/* ---------- colors ---------- */
+function colorFn() {
+  if (ui.color === 'score') {
+    const ramp = d3.interpolateLab(css('--seq-lo'), css('--seq-hi'));
+    const n = M.valid.length;
+    return (d) => d.value == null ? null : ramp(n <= 1 ? 1 : 1 - (d.rank - 1) / (n - 1));
+  }
+  const keys = ui.color === 'niche' ? M.niches : M.ops;
+  const cols = CATS.map(css);
+  const key = (d) => ui.color === 'niche' ? d.niche : d.op;
+  return (d) => {
+    const i = keys.indexOf(key(d));
+    if (d.value == null) return null;
+    return i < 0 ? css('--muted') : i < cols.length ? cols[i] : css('--muted');
+  };
+}
+function catLabel(k) { return ui.color === 'niche' ? '生态位 ' + k : (OP_NAMES[k] || k); }
+
+function renderLegend() {
+  const parts = [];
+  if (ui.color === 'score') {
+    const lo = M.valid[M.valid.length - 1], hi = M.valid[0];
+    parts.push(`<span>按排名着色：<span class="mono">${esc(fmtVal(lo && lo.value))}</span><span class="ramp" style="background:linear-gradient(90deg,var(--seq-lo),var(--seq-hi))"></span><span class="mono">${esc(fmtVal(hi && hi.value))}</span>（最优）</span>`);
+  } else {
+    const keys = ui.color === 'niche' ? M.niches : M.ops;
+    if (!keys.length) parts.push('<span>这次运行没有' + (ui.color === 'niche' ? '生态位' : '算子') + '信息</span>');
+    keys.slice(0, CATS.length).forEach((k, i) => parts.push(`<span><span class="sw" style="background:var(${CATS[i]})"></span>${esc(catLabel(k))}</span>`));
+    if (keys.length > CATS.length) parts.push('<span><span class="sw" style="background:var(--muted)"></span>其他</span>');
+    if (ui.color === 'niche') parts.push('<span><span class="sw" style="background:var(--muted)"></span>未分区</span>');
+  }
+  parts.push('<span><span class="hollow"></span>无效（未通过评估）</span>');
+  parts.push('<span><span class="ln"></span>最优路径</span>');
+  parts.push('<span><span class="ln dash"></span>第二父代</span>');
+  $('legend').innerHTML = parts.join('');
+}
+
+/* ---------- summary ---------- */
+function renderSummary() {
+  const m = M.meta, unit = m.metric ? m.metric.name : 'score';
+  const bestV = M.best ? M.best.value : null;
+  const testV = m.test_score == null ? null : (M.neg ? -m.test_score : m.test_score);
+  const baseV = m.baseline_test == null ? null : (M.neg ? -m.baseline_test : m.baseline_test);
+  const gain = testV != null && baseV != null ? (M.neg ? (baseV - testV) / baseV : (testV - baseV) / Math.abs(baseV)) * 100 : null;
+  const attempts = M.nodes.filter((n) => n.op !== 'seed').length;
+  const valid = M.nodes.filter((n) => n.op !== 'seed' && n.value != null).length;
+  const status = { completed: '已完成', running: '运行中', incomplete: '未完成', failed: '失败', timeout: '超时' }[m.status] || m.status;
+  const stats = [
+    ['搜索集最优', `${fmtVal(bestV)} <small>${esc(unit)}${M.best ? ' · #' + M.best.id : ''}</small>`],
+    ['测试集', testV == null ? '—' : `${fmtVal(testV)}${gain == null ? '' : ` <small>比最近邻${gain >= 0 ? '好' : '差'} ${Math.abs(gain).toFixed(1)}%</small>`}`],
+    ['有效 / 尝试', `${valid} / ${attempts}`],
+    ['LLM 调用', fmtInt(m.llm_calls)],
+    ['Token', fmtTok(m.tokens)],
+    ['状态', esc(status || '—')],
+  ];
+  $('summary').innerHTML = stats.map(([k, v]) => `<div class="stat"><span class="k">${k}</span><span class="v">${v}</span></div>`).join('');
+  const note = LINEAGE_NOTE[m.lineage];
+  $('notice').hidden = !note;
+  $('notice').textContent = note || '';
+}
+
+/* ---------- tree ---------- */
+function visibleSet() {
+  const keep = new Set();
+  const visit = (n) => {
+    let any = ui.showInvalid || n.value != null || n.op === 'seed';
+    n.kids.forEach((k) => { const c = M.byId.get(k); if (c.parents[0] === n.id && visit(c)) any = true; });
+    if (any) keep.add(n.id);
+    return any;
+  };
+  M.nodes.filter((n) => !n.parents.length).forEach(visit);
+  return keep;
+}
+
+function layoutTree() {
+  const keep = visibleSet();
+  const toObj = (n) => ({ node: n, children: n.kids.map((k) => M.byId.get(k))
+    .filter((c) => c.parents[0] === n.id && keep.has(c.id)).sort((a, b) => a.id - b.id).map(toObj) });
+  const roots = M.nodes.filter((n) => !n.parents.length && keep.has(n.id)).sort((a, b) => a.id - b.id);
+  const top = roots.length === 1 ? toObj(roots[0]) : { node: null, children: roots.map(toObj) };
+  const h = d3.hierarchy(top);
+  d3.tree().nodeSize([ROW, COL]).separation((a, b) => a.parent === b.parent ? 1 : 1.4)(h);
+  const pos = new Map();
+  h.each((d) => { if (d.data.node) pos.set(d.data.node.id, { x: d.y, y: d.x }); });
+  return { h, pos, keep };
+}
+
+function renderTree() {
+  const svg = d3.select('#tree');
+  svg.selectAll('*').remove();
+  const { h, pos } = layoutTree();
+  const color = colorFn();
+  const lineage = ui.selected != null ? ancestors(ui.selected) : new Set();
+  if (ui.selected != null) lineage.add(ui.selected);
+  const g = svg.append('g');
+  zoomLayer = g;
+  const root = g.append('g').attr('class', ui.selected != null ? 'dim' : null);
+  const link = d3.linkHorizontal().x((p) => p.x).y((p) => p.y);
+  const edgeCls = (pid, cid) => {
+    if (lineage.has(pid) && lineage.has(cid)) return ' lineage';
+    if (M.pathIds.has(pid) && M.pathIds.has(cid) && M.byId.get(cid).parents[0] === pid) return ' best';
+    return '';
+  };
+  // second parents first, primary edges above them, best path and lineage on top
+  const second = [], primary = [];
+  M.nodes.forEach((n) => {
+    if (!pos.has(n.id)) return;
+    n.parents.forEach((p, i) => {
+      if (!pos.has(p)) return;
+      (i ? second : primary).push({ p, c: n.id, cls: 'edge' + (i ? ' second' : '') + edgeCls(p, n.id) });
+    });
+  });
+  h.children && h.data.node == null && h.children.forEach((d) => {
+    primary.push({ virtual: true, src: { x: h.y, y: h.x }, c: d.data.node.id, cls: 'edge' });
+  });
+  const rank = (e) => e.cls.includes('lineage') ? 3 : e.cls.includes('best') ? 2 : e.cls.includes('second') ? 0 : 1;
+  const edges = second.concat(primary).sort((a, b) => rank(a) - rank(b));
+  root.append('g').selectAll('path').data(edges).join('path')
+    .attr('class', (e) => e.cls)
+    .attr('d', (e) => link({ source: e.virtual ? e.src : pos.get(e.p), target: pos.get(e.c) }));
+  if (h.data.node == null) {
+    root.append('path').attr('class', 'rootmark').attr('d', d3.symbol(d3.symbolDiamond, 64)()).attr('transform', `translate(${h.y},${h.x})`);
+    root.append('text').attr('class', 'nlabel').attr('x', h.y - 8).attr('y', h.x + 3.5).attr('text-anchor', 'end').text('起点');
+  }
+  const shown = M.nodes.filter((n) => pos.has(n.id));
+  const node = root.append('g').selectAll('g').data(shown, (d) => d.id).join('g')
+    .attr('class', (d) => 'node' + (d.value == null && d.op !== 'seed' ? ' invalid' : '') + (M.pathIds.has(d.id) ? ' onpath' : '') + (d.id === ui.selected ? ' sel' : ''))
+    .attr('transform', (d) => `translate(${pos.get(d.id).x},${pos.get(d.id).y})`)
+    .on('click', (ev, d) => { ev.stopPropagation(); select(d.id); })
+    .on('mouseenter', (ev, d) => showTip($('tip'), $('canvas'), ev, d))
+    .on('mousemove', (ev, d) => showTip($('tip'), $('canvas'), ev, d))
+    .on('mouseleave', () => { $('tip').hidden = true; });
+  node.append('circle').attr('class', 'hit').attr('r', 9);
+  node.append('circle')
+    .attr('r', (d) => d.value == null ? 3.6 : d === M.best ? 7.5 : d.milestone ? 6 : 4.6)
+    .attr('fill', (d) => color(d) || (d.op === 'seed' ? css('--ink-2') : null));
+  node.filter((d) => d.milestone || d === M.best).append('text')
+    .attr('class', (d) => 'nlabel' + (d === M.best ? ' best' : ''))
+    .attr('x', 0).attr('y', (d) => d === M.best ? -12 : -10).attr('text-anchor', 'middle')
+    .text((d) => (d === M.best ? '最优 ' : '') + fmtVal(d.value));
+  svg.on('click', () => select(null));
+  zoom = d3.zoom().scaleExtent([0.15, 5]).on('zoom', (ev) => {
+    g.attr('transform', ev.transform);
+    ui.transform = ev.transform;
+    if (ev.sourceEvent) ui.zoomed = true;  // user pan/zoom: stop auto-fitting
+  });
+  svg.call(zoom).on('dblclick.zoom', null);
+  if (ui.transform && ui.zoomed) svg.call(zoom.transform, ui.transform);
+  else fit(false);
+}
+
+function fit(animate) {
+  if (!zoomLayer || ui.view !== 'tree') return;
+  const svg = d3.select('#tree'), box = zoomLayer.node().getBBox();
+  const W = $('canvas').clientWidth, H = $('canvas').clientHeight, pad = 28;
+  if (!box.width || !W) return;
+  const k = Math.min(2, (W - 2 * pad) / box.width, (H - 2 * pad) / box.height);
+  const t = d3.zoomIdentity.translate((W - box.width * k) / 2 - box.x * k, (H - box.height * k) / 2 - box.y * k).scale(k);
+  (animate ? svg.transition().duration(350) : svg).call(zoom.transform, t);
+  ui.zoomed = false;
+}
+
+function centerOn(id) {
+  if (ui.view !== 'tree' || !zoomLayer) return;
+  const el = zoomLayer.selectAll('.node').filter((d) => d.id === id).node();
+  if (!el) return;
+  const t = el.transform.baseVal.consolidate().matrix;
+  const svg = d3.select('#tree'), W = $('canvas').clientWidth, H = $('canvas').clientHeight;
+  const k = Math.max(ui.transform ? ui.transform.k : 1, 0.9);
+  svg.transition().duration(350).call(zoom.transform, d3.zoomIdentity.translate(W / 2 - t.e * k, H / 2 - t.f * k).scale(k));
+  ui.zoomed = true;
+}
+
+function showTip(tip, host, ev, d) {
+  const r = host.getBoundingClientRect();
+  const concept = (d.concept || '').replace(/[*#`]/g, '').slice(0, 90);
+  tip.innerHTML = `<b>#${d.id}</b> · ${esc(OP_NAMES[d.op] || d.op || '—')}${d.niche != null && d.niche >= 0 ? ' · 生态位 ' + d.niche : ''}<br>`
+    + (d.value == null ? '无效' : `<b>${fmtVal(d.value)}</b>${d.delta != null ? ' (' + fmtDelta(d) + ' 相对父代)' : ''}`)
+    + (concept ? `<br>${esc(concept)}${(d.concept || '').length > 90 ? '…' : ''}` : '');
+  tip.hidden = false;
+  const x = ev.clientX - r.left + 14, y = ev.clientY - r.top + 12;
+  tip.style.left = Math.min(x, r.width - tip.offsetWidth - 6) + 'px';
+  tip.style.top = (y + tip.offsetHeight > r.height ? y - tip.offsetHeight - 20 : y) + 'px';
+}
+
+/* ---------- list ---------- */
+function renderList() {
+  const color = colorFn();
+  const rows = M.nodes.filter((n) => ui.showInvalid || n.value != null || n.op === 'seed').slice();
+  if (ui.sortBy === 'value') rows.sort((a, b) => (a.rank || 1e9) - (b.rank || 1e9));
+  else rows.sort((a, b) => a.id - b.id);
+  const unit = M.meta.metric ? M.meta.metric.name : 'score';
+  $('list').innerHTML = `<table><thead><tr>
+      <th class="num"><button type="button" data-sort="id">#${ui.sortBy === 'id' ? ' ↓' : ''}</button></th>
+      <th>算子</th><th>生态位</th>
+      <th class="num"><button type="button" data-sort="value">${esc(unit)}${ui.sortBy === 'value' ? ' ↓' : ''}</button></th>
+      <th class="num">相对父代</th><th>父代</th><th class="num">调用</th><th>思路</th></tr></thead><tbody>`
+    + rows.map((n) => `<tr data-id="${n.id}" class="${n.id === ui.selected ? 'sel' : ''}">
+      <td class="num">${n.id}</td>
+      <td>${esc(OP_NAMES[n.op] || n.op || '—')}</td>
+      <td>${n.niche != null && n.niche >= 0 ? n.niche : '—'}</td>
+      <td class="num">${n.value == null ? '<span style="color:var(--bad)">无效</span>' : `<span class="sw" style="display:inline-block;width:8px;height:8px;border-radius:50%;margin-right:6px;background:${color(n)}"></span>${fmtVal(n.value)}`}</td>
+      <td class="num" style="color:${n.improved == null ? 'inherit' : n.improved ? 'var(--good)' : 'var(--bad)'}">${fmtDelta(n)}</td>
+      <td class="mono">${n.parents.map((p) => '#' + p).join(' ') || '—'}</td>
+      <td class="num">${n.calls == null ? '—' : n.calls}</td>
+      <td class="concept">${esc((n.concept || '').replace(/[*#`]/g, '').slice(0, 120))}</td></tr>`).join('')
+    + '</tbody></table>';
+}
+
+/* ---------- trend ---------- */
+function renderTrend() {
+  const wrap = $('trend-wrap'), svg = d3.select('#trend');
+  svg.selectAll('*').remove();
+  const W = wrap.clientWidth, H = wrap.clientHeight;
+  if (!W) return;
+  const mg = { l: 56, r: 16, t: 14, b: 46 };
+  const pts = M.chrono.filter((n) => n.value != null && n.calls != null);
+  if (!pts.length) return;
+  const vals = pts.map((n) => n.value).sort((a, b) => a - b);
+  const q = (p) => vals[Math.min(vals.length - 1, Math.floor(p * (vals.length - 1)))];
+  // keep the axis on the useful range: best value to the 90th percentile of the rest
+  let lo = M.neg ? vals[0] : q(0.1), hi = M.neg ? q(0.9) : vals[vals.length - 1];
+  if (M.best) { lo = Math.min(lo, M.best.value); hi = Math.max(hi, M.best.value); }
+  const pad = (hi - lo || Math.abs(hi) || 1) * 0.08;
+  const x = d3.scaleLinear().domain([0, M.maxCalls]).range([mg.l, W - mg.r]);
+  const y = d3.scaleLinear().domain([lo - pad, hi + pad]).range([H - mg.b, mg.t]).nice();
+  const yc = (v) => y(Math.max(y.domain()[0], Math.min(y.domain()[1], v)));
+  const out = (v) => v < y.domain()[0] || v > y.domain()[1];
+  svg.append('g').attr('class', 'grid').selectAll('line').data(y.ticks(4)).join('line')
+    .attr('x1', mg.l).attr('x2', W - mg.r).attr('y1', y).attr('y2', y);
+  svg.append('g').attr('class', 'axis').attr('transform', `translate(0,${H - mg.b})`)
+    .call(d3.axisBottom(x).ticks(Math.max(2, Math.floor(W / 90))).tickSizeOuter(0));
+  svg.append('g').attr('class', 'axis').attr('transform', `translate(${mg.l},0)`)
+    .call(d3.axisLeft(y).ticks(4).tickSize(0).tickPadding(6).tickFormat(fmtVal)).select('.domain').remove();
+  svg.append('text').attr('class', 'axis-title').attr('x', W - mg.r).attr('y', H - 8).attr('text-anchor', 'end').text(BY_SAMPLE() ? '样本序号' : 'LLM 调用次数');
+  // invalid attempts as ticks along the bottom
+  const bad = M.chrono.filter((n) => n.value == null && n.calls != null && n.op !== 'seed');
+  svg.append('g').selectAll('line').data(bad).join('line')
+    .attr('x1', (d) => x(d.calls)).attr('x2', (d) => x(d.calls)).attr('y1', H - mg.b - 6).attr('y2', H - mg.b)
+    .style('stroke', 'var(--bad)').attr('stroke-width', 1.2).attr('opacity', 0.7);
+  const color = colorFn();
+  svg.append('g').selectAll('circle').data(pts).join('circle')
+    .attr('cx', (d) => x(d.calls)).attr('cy', (d) => yc(d.value))
+    .attr('r', (d) => d.id === ui.selected ? 5 : 3)
+    .attr('fill', (d) => out(d.value) ? 'none' : color(d))
+    .style('stroke', (d) => d.id === ui.selected ? 'var(--ink)' : out(d.value) ? 'var(--muted)' : 'var(--surface)')
+    .attr('stroke-width', (d) => d.id === ui.selected ? 2 : 1);
+  // best-so-far step line
+  const steps = [];
+  M.chrono.forEach((n) => { if (n.calls != null && n.bestSoFar != null) steps.push([n.calls, n.bestSoFar]); });
+  steps.push([M.maxCalls, steps.length ? steps[steps.length - 1][1] : null]);
+  svg.append('path').attr('fill', 'none').style('stroke', 'var(--path)').attr('stroke-width', 2)
+    .attr('d', d3.line().curve(d3.curveStepAfter).x((s) => x(s[0])).y((s) => yc(s[1]))(steps.filter((s) => s[1] != null)));
+  svg.append('g').selectAll('circle').data(M.chrono.filter((n) => n.milestone && n.calls != null)).join('circle')
+    .attr('cx', (d) => x(d.calls)).attr('cy', (d) => yc(d.value)).attr('r', 4.5)
+    .style('fill', 'var(--path)').style('stroke', 'var(--surface)').attr('stroke-width', 2);
+  if (M.best) {
+    svg.append('text').attr('class', 'nlabel best').attr('x', Math.min(x(M.best.calls) + 6, W - mg.r - 4))
+      .attr('y', yc(M.best.value) + (M.neg ? 14 : -8)).attr('text-anchor', x(M.best.calls) > W - 120 ? 'end' : 'start')
+      .text('最优 ' + fmtVal(M.best.value) + ' · #' + M.best.id);
+  }
+  // hover: crosshair + nearest candidate
+  const cross = svg.append('line').attr('y1', mg.t).attr('y2', H - mg.b).style('stroke', 'var(--muted)').attr('stroke-dasharray', '2 2').attr('opacity', 0);
+  const tip = $('trend-tip');
+  const nearest = (mx, my) => {
+    let bestD = Infinity, hit = null;
+    pts.forEach((n) => { const dx = x(n.calls) - mx, dy = yc(n.value) - my, dd = dx * dx + dy * dy; if (dd < bestD) { bestD = dd; hit = n; } });
+    return { hit, d: Math.sqrt(bestD) };
+  };
+  svg.append('rect').attr('x', mg.l).attr('y', mg.t).attr('width', Math.max(0, W - mg.l - mg.r)).attr('height', Math.max(0, H - mg.t - mg.b))
+    .attr('fill', 'transparent').style('cursor', 'crosshair')
+    .on('mousemove', (ev) => {
+      const [mx, my] = d3.pointer(ev);
+      const c = Math.round(x.invert(mx));
+      const before = M.chrono.filter((n) => n.calls != null && n.calls <= c && n.bestSoFar != null);
+      const bsf = before.length ? before[before.length - 1].bestSoFar : null;
+      const { hit, d } = nearest(mx, my);
+      cross.attr('x1', mx).attr('x2', mx).attr('opacity', 1);
+      tip.innerHTML = `第 <b>${c}</b> ${BY_SAMPLE() ? '个样本' : '次调用'} · 目前最优 <b>${fmtVal(bsf)}</b>`
+        + (hit && d < 14 ? `<br>#${hit.id} ${esc(OP_NAMES[hit.op] || hit.op || '')} · <b>${fmtVal(hit.value)}</b>（点击查看）` : '');
+      tip.hidden = false;
+      const r = wrap.getBoundingClientRect();
+      tip.style.left = Math.min(mx + 12, r.width - tip.offsetWidth - 6) + 'px';
+      tip.style.top = Math.max(4, my - tip.offsetHeight - 8) + 'px';
+    })
+    .on('mouseleave', () => { cross.attr('opacity', 0); tip.hidden = true; })
+    .on('click', (ev) => { const [mx, my] = d3.pointer(ev); const { hit, d } = nearest(mx, my); if (hit && d < 14) select(hit.id, true); });
+  $('trend-legend').innerHTML = `<span><span class="ln"></span>目前最优</span><span><span class="sw" style="background:var(--ink-2)"></span>候选程序（颜色同上）</span><span><span class="sw" style="background:var(--bad);border-radius:0;width:2px"></span>无效尝试</span>`;
+}
+
+/* ---------- detail ---------- */
+function lineDiff(a, b) {
+  const A = a.split('\n'), B = b.split('\n'), n = A.length, m = B.length;
+  const L = Array.from({ length: n + 1 }, () => new Int32Array(m + 1));
+  for (let i = n - 1; i >= 0; i--) for (let j = m - 1; j >= 0; j--)
+    L[i][j] = A[i] === B[j] ? L[i + 1][j + 1] + 1 : Math.max(L[i + 1][j], L[i][j + 1]);
+  const out = [];
+  let i = 0, j = 0;
+  while (i < n && j < m) {
+    if (A[i] === B[j]) { out.push([' ', B[j]]); i++; j++; }
+    else if (L[i + 1][j] >= L[i][j + 1]) out.push(['-', A[i++]]);
+    else out.push(['+', B[j++]]);
+  }
+  while (i < n) out.push(['-', A[i++]]);
+  while (j < m) out.push(['+', B[j++]]);
+  return out;
+}
+function diffHtml(a, b) {
+  const d = lineDiff(a, b), CTX = 2, show = d.map(() => false);
+  d.forEach((r, k) => { if (r[0] !== ' ') for (let t = Math.max(0, k - CTX); t <= Math.min(d.length - 1, k + CTX); t++) show[t] = true; });
+  if (!d.some((r) => r[0] !== ' ')) return '<span class="ln gap">代码与父代相同</span>';
+  let html = '', skipped = 0;
+  d.forEach((r, k) => {
+    if (!show[k]) { skipped++; return; }
+    if (skipped) { html += `<span class="ln gap">··· ${skipped} 行未改动</span>`; skipped = 0; }
+    html += `<span class="ln ${r[0] === '+' ? 'add' : r[0] === '-' ? 'del' : ''}">${r[0]} ${esc(r[1])}</span>`;
+  });
+  if (skipped) html += `<span class="ln gap">··· ${skipped} 行未改动</span>`;
+  return html;
+}
+let codeMode = 'code';
+
+function renderDetail() {
+  const el = $('detail');
+  const n = ui.selected != null ? M.byId.get(ui.selected) : null;
+  if (!n) {
+    el.innerHTML = '<p class="empty">点击图中的节点，查看这个程序的得分、思路、父代和代码。</p>';
+    return;
+  }
+  const color = colorFn()(n);
+  const unit = M.meta.metric ? M.meta.metric.name : 'score';
+  const parent = n.parents.length ? M.byId.get(n.parents[0]) : null;
+  const pills = [];
+  if (n.op === 'seed') pills.push('<span class="pill mute">起点</span>');
+  else if (n.value == null) pills.push('<span class="pill bad">✕ 无效</span>');
+  else pills.push('<span class="pill good">✓ 有效</span>');
+  if (n === M.best) pills.push('<span class="pill best">★ 当前最优</span>');
+  else if (n.milestone) pills.push('<span class="pill best">刷新过最优</span>');
+  if (M.pathIds.has(n.id) && n !== M.best) pills.push('<span class="pill best">在最优路径上</span>');
+  if (n.retained === true) pills.push('<span class="pill mute">仍在种群</span>');
+  const niche = n.niche != null && n.niche >= 0 ? `<span class="chip"><span class="sw" style="background:var(${CATS[M.niches.indexOf(n.niche) % CATS.length]})"></span>生态位 ${n.niche}</span>` : '';
+  const kv = [];
+  if (n.rank) kv.push(['排名', `${n.rank} / ${M.valid.length}`]);
+  if (n.calls != null && !BY_SAMPLE()) kv.push(['LLM 调用', `第 ${n.calls} 次`]);
+  if (n.tokens) kv.push(['本步 Token', fmtInt(n.tokens)]);
+  if (n.eval_s != null) kv.push(['评估耗时', n.eval_s.toFixed(2) + ' s']);
+  const hyp = n.hypothesis && typeof n.hypothesis === 'object' ? n.hypothesis : null;
+  const HYP = { observation: '观察', mechanism: '机制', intervention: '改动', prediction: '预期', risk: '风险' };
+  const evid = n.evidence && n.evidence.wins != null ? n.evidence : null;
+  const kids = n.kids.slice().sort((a, b) => a - b);
+  const linkBtns = (ids) => ids.length ? ids.map((i) => {
+    const k = M.byId.get(i);
+    return `<button type="button" data-goto="${i}">#${i}${k && k.value != null ? ' · ' + fmtVal(k.value) : k ? ' · 无效' : ''}</button>`;
+  }).join('') : '<span class="none">无</span>';
+  el.innerHTML = `
+    <div class="d-head"><span class="d-id">#${n.id}</span>
+      <span class="chip">${color ? `<span class="sw" style="background:${color}"></span>` : ''}${esc(OP_NAMES[n.op] || n.op || '算子未知')}</span>${niche}${pills.join('')}</div>
+    <div class="metric"><span class="big">${n.value == null ? '—' : fmtVal(n.value)}</span><span class="unit">${esc(unit)}</span>
+      ${n.delta != null ? `<span class="delta ${n.improved ? 'good' : n.delta === 0 ? '' : 'bad'}">${n.improved ? '▲ 改进' : n.delta === 0 ? '持平' : '▼ 退步'} ${fmtDelta(n)}（父代 #${parent.id}）</span>` : ''}</div>
+    ${kv.length ? `<dl class="kv">${kv.map(([k, v]) => `<dt>${k}</dt><dd>${v}</dd>`).join('')}</dl>` : ''}
+    ${n.error ? `<div class="err">${esc(n.error)}</div>` : ''}
+    ${n.concept ? `<div class="sec"><h3>思路</h3><p>${esc(n.concept.replace(/\*\*/g, ''))}</p></div>` : ''}
+    ${hyp ? `<div class="sec"><h3>优化方向（假设）</h3><div class="hyp">${Object.keys(HYP).filter((k) => hyp[k]).map((k) => `<div><b>${HYP[k]}</b>${esc(hyp[k])}</div>`).join('')}</div></div>` : ''}
+    ${n.reflection ? `<div class="sec"><h3>优化方向（反思）</h3><p>${esc(n.reflection)}</p></div>` : ''}
+    ${evid ? `<div class="sec"><h3>逐实例对比父代</h3><p class="mono">胜 ${evid.wins} · 负 ${evid.losses}${evid.status ? ' · ' + esc(evid.status) : ''}</p></div>` : ''}
+    <div class="sec"><h3>父代${n.parents.length > 1 ? '（第一个为主父代）' : ''}</h3><div class="links">${linkBtns(n.parents)}</div></div>
+    <div class="sec"><h3>子代 · ${kids.length}</h3><div class="links">${linkBtns(kids)}</div></div>
+    ${n.code ? `<div class="sec"><div class="codebar"><h3>代码</h3><span class="spacer"></span>
+        ${parent && parent.code ? `<div class="seg" role="group" aria-label="代码视图"><button type="button" data-code="code" aria-pressed="${codeMode === 'code'}">全文</button><button type="button" data-code="diff" aria-pressed="${codeMode === 'diff'}">相对父代</button></div>` : ''}
+        <button type="button" class="btn" id="copy">复制</button></div>
+      <pre class="code" id="code">${codeMode === 'diff' && parent && parent.code ? diffHtml(parent.code.trim(), n.code.trim()) : n.code.trim().split('\n').map((l) => `<span class="ln">${esc(l)}</span>`).join('')}</pre></div>` : ''}`;
+  el.querySelectorAll('[data-goto]').forEach((b) => b.addEventListener('click', () => select(+b.dataset.goto, true)));
+  el.querySelectorAll('[data-code]').forEach((b) => b.addEventListener('click', () => { codeMode = b.dataset.code; renderDetail(); }));
+  const copy = $('copy');
+  if (copy) copy.addEventListener('click', () => {
+    const done = () => { copy.textContent = '已复制'; setTimeout(() => { copy.textContent = '复制'; }, 1500); };
+    const fallback = () => { const r = document.createRange(); r.selectNodeContents($('code')); const s = getSelection(); s.removeAllRanges(); s.addRange(r); copy.textContent = '已选中，按 Ctrl+C'; };
+    try { navigator.clipboard.writeText(n.code).then(done, fallback); } catch (e) { fallback(); }
+  });
+}
+
+/* ---------- wiring ---------- */
+function select(id, center) {
+  ui.selected = id;
+  renderMain();
+  renderTrend();
+  renderDetail();
+  if (center && id != null) centerOn(id);
+}
+function renderMain() {
+  $('canvas').hidden = ui.view !== 'tree';
+  $('list').hidden = ui.view !== 'list';
+  $('view-tree').setAttribute('aria-pressed', ui.view === 'tree');
+  $('view-list').setAttribute('aria-pressed', ui.view === 'list');
+  document.querySelectorAll('[data-color]').forEach((b) => b.setAttribute('aria-pressed', b.dataset.color === ui.color));
+  $('show-invalid').checked = ui.showInvalid;
+  renderLegend();
+  if (ui.view === 'tree') renderTree(); else renderList();
+}
+function renderAll() {
+  renderSummary();
+  renderMain();
+  renderTrend();
+  renderDetail();
+}
+function showRun(label, keepView) {
+  const idx = Math.max(0, RUNS.findIndex((r) => r.meta.label === label));
+  const run = RUNS[idx];
+  ui.run = run.meta.label;
+  store.set('run', ui.run);
+  $('run').value = String(idx);
+  M = buildModel(run);
+  if (!keepView) { ui.zoomed = false; ui.transform = null; ui.selected = M.best ? M.best.id : null; codeMode = 'code'; }
+  else if (ui.selected != null && !M.byId.has(ui.selected)) ui.selected = M.best ? M.best.id : null;
+  document.title = 'LLM4AD 演化树 · ' + ui.run;
+  $('tree').setAttribute('aria-label', `${ui.run} 的演化树，${M.nodes.length} 个节点`);
+  renderAll();
+}
+function fillRuns() {
+  $('run').innerHTML = RUNS.map((r, i) => {
+    const m = r.meta, neg = m.metric && m.metric.negate;
+    const vals = r.nodes.map((n) => n.score).filter((s) => s != null);
+    const b = vals.length ? (neg ? -Math.max(...vals) : Math.max(...vals)) : null;
+    return `<option value="${i}">${esc(m.label)}${b == null ? '' : ' · ' + fmtVal(b)}${m.status === 'running' ? ' · 运行中' : ''}</option>`;
+  }).join('');
+}
+function boot() {
+  if (!RUNS.length) { $('summary').innerHTML = '<p class="fail">没有可显示的运行。</p>'; return; }
+  fillRuns();
+  showRun(ui.run);
+}
+
+$('run').addEventListener('change', (e) => showRun(RUNS[+e.target.value].meta.label));
+$('view-tree').addEventListener('click', () => { ui.view = 'tree'; renderMain(); });
+$('view-list').addEventListener('click', () => { ui.view = 'list'; renderMain(); });
+document.querySelectorAll('[data-color]').forEach((b) => b.addEventListener('click', () => {
+  ui.color = b.dataset.color; store.set('color', ui.color); renderMain(); renderTrend(); renderDetail();
+}));
+$('show-invalid').addEventListener('change', (e) => { ui.showInvalid = e.target.checked; store.set('showInvalid', ui.showInvalid); ui.zoomed = false; renderMain(); });
+$('fit').addEventListener('click', () => fit(true));
+$('goto-best').addEventListener('click', () => M && M.best && select(M.best.id, true));
+$('list').addEventListener('click', (e) => {
+  const s = e.target.closest('[data-sort]');
+  if (s) { ui.sortBy = s.dataset.sort; renderList(); return; }
+  const tr = e.target.closest('tr[data-id]');
+  if (tr) select(+tr.dataset.id);
+});
+let resizeTimer = null;
+window.addEventListener('resize', () => { clearTimeout(resizeTimer); resizeTimer = setTimeout(() => { if (M) { renderTrend(); if (!ui.zoomed) fit(false); } }, 150); });
+const rethemed = () => { if (M) { renderMain(); renderTrend(); renderDetail(); } };
+try { matchMedia('(prefers-color-scheme: dark)').addEventListener('change', rethemed); } catch (e) { /* old browsers */ }
+new MutationObserver(rethemed).observe(document.documentElement, { attributes: true, attributeFilter: ['data-theme'] });
+
+async function poll() {
+  try {
+    const res = await fetch('data.json', { cache: 'no-store' });
+    const text = await res.text();
+    $('live').classList.remove('stale');
+    $('live').textContent = '实时 · ' + new Date().toLocaleTimeString('zh-CN', { hour12: false });
+    if (text !== lastSig) {
+      const first = !lastSig;
+      lastSig = text;
+      RUNS = JSON.parse(text);
+      fillRuns();
+      if (first) showRun(ui.run); else showRun(ui.run, true);
+    }
+  } catch (e) {
+    $('live').classList.add('stale');
+    $('live').textContent = '连接中断，重试中';
+  }
+  setTimeout(poll, POLL_MS);
+}
+
+if (typeof d3 === 'undefined') {
+  $('summary').innerHTML = '<p class="fail">图形库 d3 没有加载成功（需要能访问 cdnjs.cloudflare.com）。</p>';
+} else if (LIVE) {
+  $('live').hidden = false;
+  poll();
+} else {
+  boot();
+}
+</script>

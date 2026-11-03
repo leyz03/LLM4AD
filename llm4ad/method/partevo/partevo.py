@@ -72,6 +72,7 @@ class PartEvo:
 
                  use_resource_tilt: bool = False,
                  bert_model_path: str = '',
+                 niche_log_path: str = None,
                  **kwargs):
 
         # Core components for evaluation and task context
@@ -121,7 +122,8 @@ class PartEvo:
                                     resource_tilt_alpha=2.0,
                                     bert_model_path=bert_model_path,
                                     feature_type=self.feature_used,
-                                    debug_flag=self._debug_mode)
+                                    debug_flag=self._debug_mode,
+                                    niche_log_path=niche_log_path)
 
         self.local_algo_base = local_algo_base
         self._sampler = PartEvoSampler(llm, self._template_program_str)
@@ -130,6 +132,9 @@ class PartEvo:
 
         # Internal counters
         self._tot_sample_nums = 0
+        # Lineage ids. _tot_sample_nums advances only after registration, so concurrent
+        # samplers (init runs several) would read the same value; next() on a count is atomic.
+        self._sample_ids = itertools.count(1)
         # Set when an LLM wrapper interrupts a sampler thread (e.g. budget exhausted)
         self._llm_interrupted = False
 
@@ -210,13 +215,13 @@ class PartEvo:
             func.sample_time = None
             func.response = None
             func.prompt = None
-            func.sample_num = self._tot_sample_nums + 1
+            func.sample_num = next(self._sample_ids)
 
             # register to the population
             self._pool.register_function(offspring=func, from_which_cluster=None)
 
             if self._profiler is not None:
-                self._profiler.register_function(func)
+                self._profiler.register_function(func, program=program_str)
                 if isinstance(self._profiler, PartEvoProfiler):
                     self._profiler.register_population(self._pool)
                 self._tot_sample_nums += 1
@@ -271,12 +276,13 @@ class PartEvo:
         if parent_number is not None:
             func.parents = parent_number
         func.operator = operator_name
+        func.niche = from_which_cluster
         func.evaluate_time = eval_time
         func.algorithm = thought
         func.sample_time = sample_time
         func.response = response
         func.prompt = prompt
-        func.sample_num = self._tot_sample_nums + 1
+        func.sample_num = next(self._sample_ids)
         if reflction:
             func.reflction = reflction
 

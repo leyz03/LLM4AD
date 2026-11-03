@@ -136,6 +136,13 @@ class ProfilerBase:
             'operator': function.operator,
             'program': program,
         }
+        # Lineage, when the method records it (EoH, PartEvo); read by GUI/evotree.
+        if function.algorithm:
+            content['algorithm'] = function.algorithm
+        for attr in ('sample_num', 'parents', 'niche'):
+            value = getattr(function, attr, None)
+            if value is not None:
+                content[attr] = [int(v) for v in value] if attr == 'parents' else int(value)
 
         if record_type == 'history':
             lower_bound = ((sample_order - 1) // record_sep) * record_sep
