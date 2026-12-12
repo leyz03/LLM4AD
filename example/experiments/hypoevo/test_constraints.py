@@ -305,3 +305,55 @@ def test_constraints_off_leaves_no_trace(tmp_path):
     m.evaluator.evaluate_program = task.run
     m.run()
     assert not (tmp_path / 'gates.jsonl').exists() and m.champion is None and not hasattr(task, 'keep_solutions')
+
+
+def test_an_instance_no_program_solves_stops_blocking_after_three_programs_fail_it(tmp_path):
+    # hoffman1993, 2026-12-11: no program solved one search instance in the time limit, so G2 kept every program out
+    # and the population held one stand-in for the whole run. 'hard' is that instance here.
+    table = {'s1': [{'a': .5, 'hard': None}], 's2': [{'a': .6, 'hard': None}], 's3': [{'a': .7, 'hard': None}],
+             'better': [{'a': .9, 'hard': None}], 'broken': [{'a': .95, 'hard': None, 'tiny': None}]}
+    task = FakeTask(table, ('a', 'hard'))
+    m, _ = method(tmp_path, table, [reply('better')], seeds=('s1', 's2', 's3'), repairs=0)
+    m.evaluation = task
+    m.evaluator.evaluate_program = task.run
+    best = m.run()
+    decisions = [g for g in gates(tmp_path) if g[0] == 'G2']
+    # The first two fail the same instance, so both stand in; the third failure makes 'hard' unsolved.
+    assert decisions[:3] == [('G2', 1, 'stand_in'), ('G2', 2, 'stand_in'), ('G2', 3, 'passed_unsolved')]
+    assert ('G2', 4, 'passed_unsolved') in decisions and m._unsolved() == {'hard'}
+    assert best.concept == 'better' and m.champion is best
+    assert {x.concept for x in m.population.members} >= {'s3', 'better'}
+
+
+def test_once_a_program_solves_the_instance_failing_it_blocks_again(tmp_path):
+    table = {'s1': [{'a': .5, 'hard': None}], 's2': [{'a': .6, 'hard': None}], 's3': [{'a': .9, 'hard': None}],
+             'solver': [{'a': .3, 'hard': .3}], 'relapse': [{'a': .99, 'hard': None}]}
+    task = FakeTask(table, ('a', 'hard'))
+    m, llm = method(tmp_path, table, [reply('solver'), reply('relapse')], seeds=('s1', 's2', 's3'), repairs=0)
+    m.evaluation = task
+    m.evaluator.evaluate_program = task.run
+    best = m.run()
+    log = gates(tmp_path)
+    assert ('G2', 3, 'left') in log and ('G2', 5, 'rejected') in log
+    # 's3' was the champion while nobody solved 'hard'; 'solver' scores less on average but fails nothing.
+    assert best.concept == 'solver' and [x.concept for x in m.population.members] == ['solver']
+    champion = [json.loads(x) for x in (tmp_path / 'gates.jsonl').read_text().splitlines()
+                if json.loads(x)['decision'] == 'new_champion']
+    assert [c['id'] for c in champion] == [3, 4] and champion[-1]['reason'] == 'champion_fails_search'
+
+
+def test_unsolved_after_zero_keeps_every_failure_blocking(tmp_path):
+    table = {'s1': [{'a': .5, 'hard': None}], 's2': [{'a': .6, 'hard': None}], 's3': [{'a': .7, 'hard': None}]}
+    task = FakeTask(table, ('a', 'hard'))
+    m, _ = method(tmp_path, table, [reply('s1')], seeds=('s1', 's2', 's3'), unsolved_after=0, repairs=0)
+    m.evaluation = task
+    m.evaluator.evaluate_program = task.run
+    m.run()
+    assert {g[2] for g in gates(tmp_path) if g[0] == 'G2'} == {'stand_in'} and m.champion is None
+
+
+def test_a_repair_request_says_which_failures_do_not_reject():
+    from llm4ad.method.hypoevo.constraints import failure_report
+    text = failure_report(outcome({'a': None, 'hard': None, 'b': .5}), unsolved={'hard'})
+    assert 'A failure on hard does not reject a program' in text
+    assert text.index('- a:') < text.index('- hard:')

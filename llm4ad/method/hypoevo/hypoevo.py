@@ -227,7 +227,10 @@ class HypoEvo:
         self.champion = None
         self.champion_evaluations = {}  # confirmation results of the champion, by block
         self.failed_seeds = []
-        self.provisional = 0  # failures of the only member while no failure-free program exists
+        # G2 counts only blocking failures: those on instances some program of the run solved, or that fewer than
+        # constraints.unsolved_after programs have failed. solved: instances with an accepted run; failed_by: {instance:
+        # ids of programs that failed it}; repeat_failures: {id: failures a repeat showed beyond the member's result}.
+        self.solved, self.failed_by, self.repeat_failures = set(), {}, {}
         # While no champion exists, failures seen outside a member's own result (a repeat, the confirmation set), by
         # id, and the ids measured on the whole confirmation set: what the run returns then is the member with the
         # fewest failures over the same instances (_fallback), not the last stand-in (README §19.3).
@@ -383,8 +386,33 @@ class HypoEvo:
     def _evaluate(self, code, source, **kwargs):
         result = normalized_result(self.evaluator.evaluate_program(code, **kwargs))
         if self.constraints:
+            for name, run in (result.get('instances') or {}).items():
+                if run['status'] == 'ok':
+                    self.solved.add(name)
+                else:
+                    self.failed_by.setdefault(name, set()).add(source)
             self.known.update(source, result)
         return result
+
+    def _unsolved(self):
+        """Instances no program of the run has solved, though at least unsolved_after distinct programs tried."""
+        after = self.constraints.unsolved_after
+        return {n for n, ids in self.failed_by.items() if after and n not in self.solved and len(ids) >= after}
+
+    def _blocking(self, result):
+        """G2's failures: all of them but those on unsolved instances."""
+        unsolved = self._unsolved()
+        return {n for n in failures(result) if n not in unsolved}
+
+    def _rejects(self, result):
+        return result['score'] is None or bool(self._blocking(result))
+
+    def _report(self, result):
+        return failure_report(result, unsolved=self._unsolved())
+
+    def _level(self, x):
+        """How far a member is from failure-free: blocking failures in its result plus those its repeat showed."""
+        return len(self._blocking(x.result)) + self.repeat_failures.get(x.id, 0)
 
     def _gate_log(self, gate_name, candidate_id, decision, **details):
         with (self.log_dir / 'gates.jsonl').open('a', encoding='utf-8') as f:
@@ -392,19 +420,25 @@ class HypoEvo:
                                 **details}, ensure_ascii=False, allow_nan=False) + '\n')
 
     def _admit(self, child, protect=False):
-        """G2: only a failure-free program enters. While none exists, the one with the fewest failures stands in as a
-        parent, alone, and leaves when the first failure-free program arrives."""
-        failed = failures(child.result)
-        if failed:
-            stand_in = not self.population.members or (self.provisional and len(failed) < self.provisional)
-            self._gate_log('G2', child.id, 'stand_in' if stand_in else 'rejected', failed=sorted(failed))
-            if not stand_in:
-                return False
-        else:
-            self._gate_log('G2', child.id, 'passed', instances=len(child.result.get('instances') or {}))
-        if failed or self.provisional:
-            self.population.members, self.population.best = [], None
-        self.provisional = len(failed)
+        """G2: only a program without blocking failures enters. While none exists, the programs with the fewest stand
+        in as parents: one, or several that fail exactly the same instances. They leave when a program with fewer
+        arrives. Members whose failures became blocking (another program solved the instance) leave the same way."""
+        blocked, failed = self._blocking(child.result), failures(child.result)
+        levels = {x.id: self._level(x) for x in self.population.members}
+        level = min(levels.values(), default=None)
+        same = level is not None and len(blocked) == level and any(
+            self._blocking(x.result) == blocked for x in self.population.members if levels[x.id] == level)
+        if blocked and not (level is None or len(blocked) < level or same):
+            self._gate_log('G2', child.id, 'rejected', failed=sorted(blocked))
+            return False
+        decision = 'stand_in' if blocked else 'passed_unsolved' if failed else 'passed'
+        self._gate_log('G2', child.id, decision, instances=len(child.result.get('instances') or {}),
+                       **({'failed': sorted(failed)} if failed else {}))
+        stale = [x for x in self.population.members if levels[x.id] > len(blocked) or
+                 (blocked and self._blocking(x.result) != blocked)]
+        for x in stale:
+            self._gate_log('G2', x.id, 'left', failed=sorted(self._blocking(x.result)), replaced_by=child.id)
+            self._evict(x)
         return self.population.register(child, protect=protect)
 
     def _evict(self, child):
@@ -416,8 +450,8 @@ class HypoEvo:
         """After a child: send it back while it fails (G2, or a failure G4 finds), then let it challenge (G4)."""
         for repair in range(self.constraints.repairs + 1):
             problem = ''
-            if result['score'] is None or failures(result):
-                problem = failure_report(result)
+            if self._rejects(result):
+                problem = self._report(result)
             elif child is not None:
                 problem = self._challenge(child)
             if not problem or not code or repair == self.constraints.repairs or self.llm.remaining <= 0:
@@ -460,28 +494,33 @@ class HypoEvo:
         champion = self.champion
         if not any(x is child for x in self.population.members):
             return ''
-        if champion is not None and child.score <= champion.score:
+        # A champion admitted while an instance was unsolved may fail it after another program solved it: a challenger
+        # without that failure challenges whatever its score, and replaces it if it passes the repeat and confirmation.
+        outranks = champion is not None and self._level(champion) > self._level(child)
+        if champion is not None and child.score <= champion.score and not outranks:
             return ''
         again = self._evaluate(child.code, child.id)
-        if again['score'] is None or failures(again):
+        if self._rejects(again):
             if champion is None and all(x is child for x in self.population.members):
                 # The only member stays, as a stand-in with the failures the repeat showed: evicting it would let in
                 # any program, however many instances it fails.
-                count = len(failures(again)) if again['score'] is not None else len(child.result.get('instances') or {})
+                count = len(self._blocking(again)) if again['score'] is not None else \
+                    len(child.result.get('instances') or {})
                 self.extra_failures[child.id] = self.extra_failures.get(child.id, 0) + count
-                self.provisional = max(1, count)
+                self.repeat_failures[child.id] = max(1, count)
                 self._gate_log('G4', child.id, 'failed_on_repeat', failed=sorted(failures(again)), kept=True)
             else:
                 self._gate_log('G4', child.id, 'failed_on_repeat', failed=sorted(failures(again)))
                 self._evict(child)
-            return failure_report(again)
+            return self._report(again)
         first = child.score
         child.result = merge(child.result, again)
-        if champion is not None and child.score <= champion.score:
+        if champion is not None and child.score <= champion.score and not outranks:
             self._gate_log('G4', child.id, 'not_better_on_average', first=first, mean=child.score, champion=champion.id,
                            champion_score=champion.score)
             return ''
-        evaluations, decision = {}, {'replace': True, 'reason': 'first' if champion is None else 'mean_search_score'}
+        evaluations, decision = {}, {'replace': True, 'reason': 'first' if champion is None else
+                                     'champion_fails_search' if outranks else 'mean_search_score'}
         if self.confirm_evaluator is not None:
             size = min(self.constraints.confirm_block, len(self.confirm_names))
             start = self.challenges * size % len(self.confirm_names)
@@ -496,6 +535,8 @@ class HypoEvo:
                 if block not in self.champion_evaluations:
                     self.champion_evaluations[block] = measure(champion.code, block)
                 decision = verdict(self.champion_evaluations[block], result, self.constraints.alpha)
+                if outranks and decision['reason'] != 'challenger_failed':
+                    decision = {**decision, 'replace': True, 'reason': 'champion_fails_search'}
             # A champion is failure-free on every confirmation instance, not only on the block it was compared on.
             # Without a champion the rest is measured after a failure too, so failing programs have comparable counts.
             rest = [n for n in self.confirm_names if n not in block]
@@ -592,7 +633,7 @@ class HypoEvo:
     def _closes(self, gap, result):
         """The counterexample's acceptance test: the instance now reaches the better solution's score."""
         run = (result.get('instances') or {}).get(gap['instance'])
-        closed = bool(run and run['status'] == 'ok' and not failures(result)
+        closed = bool(run and run['status'] == 'ok' and not self._blocking(result)
                       and run['score'] >= gap['best_score'] - self.constraints.gap)
         self._gate_log('G3', self.attempts, 'gap_closed' if closed else 'gap_open', instance=gap['instance'],
                        score=run['score'] if run else None, best_score=gap['best_score'], attempt=gap['attempts'])
@@ -620,7 +661,7 @@ class HypoEvo:
                 self.valid += 1
                 seed = Candidate(self.attempts, code, concept, result)
                 retained = self._admit(seed) if self.constraints else self.population.register(seed)
-                if self.constraints and failures(result) and not any(x is seed for x in self.population.members):
+                if self.constraints and self._rejects(result) and not any(x is seed for x in self.population.members):
                     self.failed_seeds.append(seed)
                 niche = seed.niche
             self._log(self.attempts, 'seed', [], code, concept, result, retained, niche, [], None,

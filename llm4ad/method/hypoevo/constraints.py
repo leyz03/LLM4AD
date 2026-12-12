@@ -5,7 +5,9 @@ The harness enforces them in code; prompts only carry the evidence. An evaluatio
 with status 'ok' for a run the checker accepted, and when evaluate_program takes instances=[names] and limit_scale=x.
 
   G2  a program that fails on any instance does not enter the population; it goes back to the model with the checker's
-      words, at most `repairs` times
+      words, at most `repairs` times. An instance that at least `unsolved_after` distinct programs of the run failed and
+      none solved is 'unsolved': a failure there does not block entry (ranking still counts it). Without this rule one
+      instance nobody solves in the time limit kept every new program out (hoffman1993, 2026-12-11)
   G3  a program whose result on an instance stays at the same value, worse than a solution known to be feasible, when
       its time limit changes is not short of search: a rule in it excludes the better solution. Nothing is rejected
       (every program of a population may share the flaw); the gap becomes a 'counterexample' step
@@ -25,6 +27,7 @@ class Constraints:
     confirm: object = None  # an evaluation on instances the search never scores on; None: G4 only measures twice
     known: dict = field(default_factory=dict)  # {instance: {'score', 'objective', 'solution' (or None), 'source'}}
     repairs: int = 2
+    unsolved_after: int = 3  # distinct failing programs, and no accepted run, that make an instance unsolved; 0: off
     gap: float = 0.002  # score difference to the best known solution that counts as a gap
     gap_attempts: int = 3  # counterexample steps per gap of one champion
     probe_scale: float = 0.2  # factor on the time limit of G3's second run
@@ -38,12 +41,18 @@ def failures(result):
     return {n: r for n, r in (result.get('instances') or {}).items() if r['status'] != 'ok'}
 
 
-def failure_report(result, limit=4):
-    """The evidence a repair request gets: what went wrong on which instance, in the checker's or Python's words."""
+def failure_report(result, limit=4, unsolved=()):
+    """The evidence a repair request gets: what went wrong on which instance, in the checker's or Python's words.
+    Failures on unsolved instances (no program of the run has solved them) come last and are named as such."""
     if result.get('score') is None:
         return f"The program was rejected before it ran, or its evaluation did not finish: {result.get('error')}"
     runs, failed = result['instances'], failures(result)
+    hard = [n for n in failed if n in unsolved]
+    failed = {**{n: r for n, r in failed.items() if n not in unsolved}, **{n: failed[n] for n in hard}}
     lines = [f'{len(failed)} of {len(runs)} instances failed. One failure is enough for a program to be rejected.']
+    if hard:
+        lines[0] = (f'{len(failed)} of {len(runs)} instances failed. A failure on {", ".join(hard)} does not reject a '
+                    'program, because no program has solved it yet; any other failure does.')
     for name, r in list(failed.items())[:limit]:
         lines.append(f"- {name}: {r['status']} after {r['wall_s']:.1f} s. {r['message'].strip()[-900:]}")
     if len(failed) > limit:
