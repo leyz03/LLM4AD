@@ -36,6 +36,7 @@ from .externalArchive import ExternalArchive
 from llm4ad.base import Function
 from .base import Evoind
 from .nichelog import NicheLogger, codebleu_similarity
+from .behaviour import tour_similarity_matrix
 from sklearn.decomposition import PCA
 from sklearn.preprocessing import StandardScaler
 from sklearn.cluster import KMeans
@@ -83,6 +84,11 @@ def get_bert_embeddings(texts: List[str], model_path: str = None) -> np.ndarray:
     return np.array(embeddings)
 
 
+class NichingError(RuntimeError):
+    """Feature extraction for (re)clustering failed. Fatal: registration's catch-all must not turn it into a
+    run that silently never forms niches."""
+
+
 def individual_feature(population: List[Evoind],
                        feature_type: Tuple[str, ...] = ('ast',),
                        save_path: str = '',
@@ -91,6 +97,7 @@ def individual_feature(population: List[Evoind],
     Calculates multi-modal features for the population to facilitate niching/clustering.
     Supported types:
     - 'ast': Structural similarity via CodeBLEU.
+    - 'tour': Behaviour similarity, tour-edge Jaccard on the evaluation's probe instances (behaviour.py).
     - 'language': Semantic similarity via BERT.
     - 'random': Gaussian noise baseline.
     - 'objective': Performance-based features.
@@ -132,6 +139,12 @@ def individual_feature(population: List[Evoind],
         # Add AST as one of the used features
         for i in range(population_size):
             features[i].extend(AST[i, :].tolist())
+
+    # 1b. Behaviour Features: rows of the tour-edge Jaccard matrix, the same layout as the AST rows.
+    if 'tour' in feature_type:
+        tours = tour_similarity_matrix([ind.function for ind in population])
+        for i in range(population_size):
+            features[i].extend(tours[i, :].tolist())
 
     # 2. Semantic Features (BERT)
     if 'language' in feature_type:
@@ -215,6 +228,7 @@ class ClusterManager:
                  bert_model_path: str = None,
                  debug_flag: bool = False,
                  niche_log_path: str = None,
+                 recluster_every: Optional[int] = None,
                  ):
         """
         Initialize the Cluster Manager.
@@ -225,7 +239,14 @@ class ClusterManager:
             intra_operators: List of available evolutionary operators.
             use_resource_tilt: If True, high-performing clusters get more sampling opportunities.
             niche_log_path: If set, append similarity/partition events there (see nichelog.py).
+            recluster_every: If set, re-partition all niche members with `feature_type` after every this many
+                valid offspring (dynamic niching; original PartEvo clusters only once). Off by default.
         """
+        if recluster_every is not None and recluster_every < 1:
+            raise ValueError('recluster_every must be a positive number of offspring')
+        self.recluster_every = recluster_every
+        self._offspring_since_recluster = 0
+        self.fatal_error: Optional[NichingError] = None  # PartEvo stops and re-raises it
         self.niche_logger = NicheLogger(niche_log_path) if niche_log_path else None
 
         self.debug_flag = debug_flag
@@ -293,8 +314,11 @@ class ClusterManager:
         temp_evo_pop = [Evoind(function=f) for f in valid_funcs]
 
         save_path = "init_debug" if self.debug_flag else ""
-        individual_feature(temp_evo_pop, feature_type=self.feature_type,
-                           save_path=save_path, bert_model_path=self.bert_model_path)
+        try:
+            individual_feature(temp_evo_pop, feature_type=self.feature_type,
+                               save_path=save_path, bert_model_path=self.bert_model_path)
+        except Exception as e:
+            raise NichingError(f'initial clustering features {self.feature_type} failed: {e}') from e
 
         features = []
         for ind in temp_evo_pop:
@@ -437,9 +461,82 @@ class ClusterManager:
                 return
             log = self.niche_logger if self.is_initialized else None
             similarity = log.similarities(offspring, self.cluster_units) if log else None
-            outcome = self._register(offspring, from_which_cluster)
+            tour_similarity = log.tour_similarities(offspring, self.cluster_units) if log else None
+            try:
+                outcome = self._register(offspring, from_which_cluster)
+            except NichingError as e:
+                self.fatal_error = self.fatal_error or e
+                raise
             if log:
-                log.offspring(offspring, from_which_cluster, outcome, similarity, self.cluster_units)
+                log.offspring(offspring, from_which_cluster, outcome, similarity, self.cluster_units,
+                              tour_similarity)
+            if self.is_initialized and self.recluster_every:
+                self._offspring_since_recluster += 1
+                if self._offspring_since_recluster >= self.recluster_every:
+                    try:
+                        self.recluster()
+                    except NichingError as e:
+                        self.fatal_error = self.fatal_error or e
+                        raise
+
+    def recluster(self):
+        """Re-partition the members of all niches with the clustering feature, then keep niche ids continuous by
+        matching new clusters to old niches on member overlap (Hungarian). Niches over capacity keep their best
+        members; stagnation counters restart."""
+        from scipy.optimize import linear_sum_assignment
+        with self._lock:
+            self._offspring_since_recluster = 0
+            members = {}
+            for c_id, unit in self.cluster_units.items():
+                for ind in unit.population:
+                    body = ind.function.body
+                    if body not in members or ind.function.score > members[body][1].function.score:
+                        members[body] = (c_id, ind)
+            old_ids = [c for c, _ in members.values()]
+            inds = [ind for _, ind in members.values()]
+            if len(inds) < self.n_clusters:
+                return
+            try:
+                individual_feature(inds, feature_type=self.feature_type, bert_model_path=self.bert_model_path)
+            except Exception as e:
+                raise NichingError(f'recluster features {self.feature_type} failed: {e}') from e
+            features = np.array([ind.feature for ind in inds])
+            labels = KMeans(n_clusters=self.n_clusters, random_state=42, n_init=10).fit_predict(features)
+            unit_ids = sorted(self.cluster_units)
+            overlap = np.zeros((self.n_clusters, len(unit_ids)))
+            for new, old in zip(labels, old_ids):
+                overlap[new, unit_ids.index(old)] += 1
+            rows, cols = linear_sum_assignment(-overlap)
+            mapping = {int(r): unit_ids[c] for r, c in zip(rows, cols)}
+            before = {int(c): [int(ind.function.sample_num) for ind in u.population]
+                      for c, u in self.cluster_units.items()}
+            grouped = {c: [] for c in unit_ids}
+            for ind, new in zip(inds, labels):
+                ind.cluster_id = mapping[int(new)]
+                grouped[ind.cluster_id].append(ind)
+            dropped = []
+            for c_id in unit_ids:
+                unit = ClusterUnit(cluster_id=c_id, max_pop_size=self.pop_size,
+                                   intra_operators=self.intra_cluster_operators,
+                                   intra_operators_parent_num=self.intra_cluster_operators_parent_num,
+                                   pop=grouped[c_id])
+                # A niche keeps its place in the operator cycle and its stagnation count: a fresh iterator would
+                # restart at the first operator every recluster and starve the last ones (2026-11-26 B2 run:
+                # lge got 145 of 853 offspring with recluster_every=16).
+                old = self.cluster_units[c_id]
+                unit._intra_operators_iterator = old._intra_operators_iterator
+                unit.cumulative_Non_improvement_count = old.cumulative_Non_improvement_count
+                if grouped[c_id]:
+                    unit._history_best_score = max(ind.function.score for ind in grouped[c_id])
+                if len(unit) > self.pop_size:
+                    unit.do_pop_management()
+                    kept_ids = {id(i) for i in unit.population}
+                    dropped += [int(i.function.sample_num) for i in grouped[c_id] if id(i) not in kept_ids]
+                self.cluster_units[c_id] = unit
+            print(f'[Manager] Reclustered {len(inds)} niche members; sizes '
+                  f'{[len(self.cluster_units[c]) for c in unit_ids]}, dropped {len(dropped)}')
+            if self.niche_logger:
+                self.niche_logger.recluster(before, mapping, dropped, self.cluster_units, self.feature_type)
 
     def _register(self, offspring: Function, from_which_cluster: int = None) -> str:
         """Returns what happened to the offspring, for the niche log."""
@@ -493,6 +590,8 @@ class ClusterManager:
                     self._manager_pop_management()
                 return outcome
 
+            except NichingError:
+                raise
             except Exception as e:
                 print(f"🚨 [Manager] Error in register_offspring: {e}")
                 traceback.print_exc()

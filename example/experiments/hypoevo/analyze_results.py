@@ -7,6 +7,7 @@ from statistics import mean, stdev
 
 # Lower is better for both: held-out tour cost, or MEC's geometric-mean gap to the strongest human baseline.
 METRIC = {'tsp': 'test_mean_cost', 'cvrp': 'test_mean_cost', 'mec': 'test_task_gap', 'tsp_eohs': 'test_gap'}
+# Any other task (config['task_specs']): test_cost = minus the task's score; the search score if it has no test split.
 
 
 def analyze(root):
@@ -24,7 +25,8 @@ def analyze(root):
                                 'total_tokens': (r.get('usage') or {}).get('total_tokens'),
                                 **{k: r.get(k) for k in ['status', 'llm_calls', 'attempts', 'valid',
                                                         'test_mean_cost', 'improvement_over_nn_percent',
-                                                        'test_task_gap', 'test_feasible_rate', 'test_gap']}})
+                                                        'test_task_gap', 'test_feasible_rate', 'test_gap',
+                                                        'test_cost', 'held_out']}})
     with (root / 'runs.csv').open('w', newline='') as f:
         writer = csv.DictWriter(f, fieldnames=list(records[0]))
         writer.writeheader()
@@ -33,7 +35,7 @@ def analyze(root):
     for task in config['tasks']:
         for method in config['methods']:
             results = [r for r in records if r['task'] == task and r['method'] == method]
-            values = [r[METRIC[task]] for r in results if r['status'] == 'completed']
+            values = [r[METRIC.get(task, 'test_cost')] for r in results if r['status'] == 'completed']
             rows.append({'task': task, 'method': method, 'completed': len(values),
                          'expected': len(results), 'mean_test_cost': mean(values) if values else None,
                          'std_test_cost': stdev(values) if len(values) > 1 else None})
@@ -46,7 +48,9 @@ def analyze(root):
              if config['backend'] == 'fake' else
              'Pilot results; no claim of significance or improvement beyond these runs.', '',
              'Lower is better: held-out tour cost for TSP/CVRP; for MEC, the geometric-mean test gap to the '
-             'strongest human baseline (DE_optimized), exp(-score) - 1; for tsp_eohs, the mean gap to LKH.',
+             'strongest human baseline (DE_optimized), exp(-score) - 1; for tsp_eohs, the mean gap to LKH; '
+             'for any other task, minus its score on the test split (on the search split if it has none: '
+             'held_out false in runs.csv).',
              'Search uses only the search split; one training-selected winner is tested after each run.',
              'Call and token caps include reflection and summary calls.', '',
              '| Task | Method | Complete/expected | Mean test cost | Std |',

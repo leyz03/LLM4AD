@@ -7,18 +7,24 @@ support paired evidence. Scalar-only evaluators still work without that claim.
 from __future__ import annotations
 
 import ast
+import copy
+import hashlib
 import json
 import math
 import random
 import re
 import time
+from collections import deque
 from dataclasses import asdict
 from pathlib import Path
 
 from ...base import SecureEvaluator
+from .constraints import BestKnown, failure_report, failures, mark_stuck, merge, profile, verdict
 from .memory import ExperimentMemory, Hypothesis
+from .explore import FORMS, ExploreTrigger, explore_parents
 from .population import Candidate, NichePopulation
-from .prompt import context, reflection_prompt, generation_prompt, summary_prompt
+from .prompt import (context, counterexample_text, diagnosis_prompt, generation_prompt, reflection_prompt,
+                     repair_prompt, summary_prompt)
 from .runtime import BudgetedLLM, BudgetExhausted
 
 
@@ -45,28 +51,89 @@ Schema and prediction checks remain identical for all transport formats.
     return Hypothesis.from_dict(value)
 
 
+NO_CONCEPT = 'Generated candidate (description omitted)'
+
+
+def single_code_block(response):
+    blocks = re.findall(r'```(?:python)?\s*\n(.*?)```', response, flags=re.S)
+    if len(blocks) != 1:
+        raise ValueError('expected one Python code block')
+    return blocks[0]
+
+
 # Importable modules for candidates; the routing harness also states them in the task description.
 ALLOWED_MODULES = ('numpy', 'math', 'random', 'statistics', 'collections', 'itertools', 'functools')
+# Modules for annotations only, always accepted and not advertised: models add `from typing import List` when a
+# template's signature uses List (knapsack's does without importing it); EoH's trimmer drops that line silently.
+ANNOTATION_MODULES = ('typing', '__future__')
 
 
-def validate_program(code, template):
-    """Strict interface/AST gate; deliberately not advertised as a security sandbox."""
-    tree, reference = ast.parse(code), ast.parse(template)
+def template_modules(template):
+    """Top-level modules the template imports: a task may need more than ALLOWED_MODULES (e.g. typing)."""
+    names = set()
+    for n in ast.parse(template).body:
+        if isinstance(n, ast.Import):
+            names |= {a.name.split('.')[0] for a in n.names}
+        elif isinstance(n, ast.ImportFrom) and not n.level and n.module:
+            names.add(n.module.split('.')[0])
+    return names
+
+
+def allowed_modules(template):
+    return tuple(ALLOWED_MODULES) + tuple(sorted(template_modules(template) - set(ALLOWED_MODULES)))
+
+
+def bare_args(args):
+    """Arguments without annotations: names, kinds and defaults."""
+    args = copy.deepcopy(args)
+    for a in [*args.posonlyargs, *args.args, *args.kwonlyargs, args.vararg, args.kwarg]:
+        if a is not None:
+            a.annotation = None
+    return ast.dump(args, include_attributes=False)
+
+
+def complete_preface(tree, reference):
+    """Put back the template's top-level statements (type aliases, constants) a candidate left out, with the
+    template's imports they may need, before the entry function: EoH and PartEvo rebuild every program on the
+    template's preface (SampleTrimmer), HypoEvo takes the model's whole code block. A template without such
+    statements (routing, MEC) leaves the candidate unchanged."""
+    preface = [n for n in reference.body if not isinstance(n, (ast.FunctionDef, ast.Expr))]
+    have = {ast.dump(n) for n in tree.body}
+    if all(isinstance(n, (ast.Import, ast.ImportFrom)) or ast.dump(n) in have for n in preface):
+        return tree
+    at = next((i for i, n in enumerate(tree.body) if isinstance(n, ast.FunctionDef)), len(tree.body))
+    tree.body[at:at] = [copy.deepcopy(n) for n in preface if ast.dump(n) not in have]
+    return tree
+
+
+def validate_program(code, template, modules=None):
+    """Strict interface/AST gate; deliberately not advertised as a security sandbox.
+    Besides imports and the entry function, a top-level statement is allowed only if the template has it verbatim
+    (type aliases and constants a task's template defines), and the template's own imports extend the allowlist.
+    modules: the task's own importable modules, in place of ALLOWED_MODULES and the template's (FrontierOR tasks
+    allow the challenge image's packages)."""
+    reference = ast.parse(template)
+    tree = complete_preface(ast.parse(code), reference)
     expected = next(n for n in reference.body if isinstance(n, ast.FunctionDef))
     functions = [n for n in tree.body if isinstance(n, ast.FunctionDef)]
     if len(functions) != 1 or functions[0].name != expected.name:
         raise ValueError('expected exactly the template entry function')
     entry = functions[0]
-    if ast.dump(entry.args, include_attributes=False) != ast.dump(expected.args, include_attributes=False):
+    if bare_args(entry.args) != bare_args(expected.args):
         raise ValueError('function signature changed')
+    # Annotations are the template's, as EoH and PartEvo splice every body into the template's signature.
+    entry.args, entry.returns = copy.deepcopy(expected.args), copy.deepcopy(expected.returns)
     if entry.decorator_list:
         raise ValueError('entry decorators not allowed')
-    allowed = set(ALLOWED_MODULES)
+    allowed = set(allowed_modules(template) if modules is None else modules) | set(ANNOTATION_MODULES)
     blocked_calls = {'open', 'exec', 'eval', 'compile', '__import__', 'getattr', 'setattr',
                      'globals', 'locals', 'vars', 'input', 'breakpoint'}
+    preface = {ast.dump(n) for n in reference.body
+               if not isinstance(n, (ast.FunctionDef, ast.Import, ast.ImportFrom, ast.Expr))}
     for n in tree.body:
-        if not isinstance(n, (ast.FunctionDef, ast.Import, ast.ImportFrom)):
-            raise ValueError('only imports and the entry function may appear at top level')
+        if not isinstance(n, (ast.FunctionDef, ast.Import, ast.ImportFrom)) and ast.dump(n) not in preface:
+            raise ValueError('only imports, the entry function and the template\'s own top-level statements '
+                             'may appear at top level')
     for n in ast.walk(tree):
         if isinstance(n, ast.Import) and any(a.name.split('.')[0] not in allowed for a in n.names):
             raise ValueError('unsupported import')
@@ -78,6 +145,16 @@ def validate_program(code, template):
             raise ValueError('unsupported builtin')
     compile(tree, '<candidate>', 'exec')
     return ast.unparse(tree) + '\n'
+
+
+def gate(evaluation, code):
+    """validate_program with the evaluation's own module list when it has one (allowed_modules)."""
+    return validate_program(code, evaluation.template_program, getattr(evaluation, 'allowed_modules', None))
+
+
+def confirm_failure_count(result, names):
+    """Failures of one confirmation measurement; an evaluation that did not finish counts every instance."""
+    return len(names) if result.get('score') is None else len(failures(result))
 
 
 def normalized_result(value):
@@ -98,21 +175,35 @@ class HypoEvo:
                  partitions=4, seed=2024, operators=('reflection', 'summary', 'cross'),
                  hypothesis_enabled=True, memory_enabled=True, include_failures=True,
                  summary_interval=6, memory_capacity=128, experience_alpha=0.05,
-                 min_rel_improvement=0.005, initial_candidate=None, initial_programs=()):
+                 min_rel_improvement=0.005, initial_candidate=None, initial_programs=(),
+                 summary_trigger='interval', dedup='code', explore=None, constraints=None):
         if not operators or set(operators) - {'reflection', 'summary', 'cross'}:
             raise ValueError('unknown or empty operator set')
+        # dedup='behaviour': a child with a member's per-instance search scores does not enter the population
+        # (docs/hypoevo-exploration/README.md §1.4 step 2). explore: None, or 'diverse' / 'single' explore forms
+        # chosen by the T2 trigger in place of the scheduled operator (explore.py).
+        if explore is not None and explore not in FORMS:
+            raise ValueError(f'explore must be None or one of {sorted(FORMS)}')
+        # 'interval': rewrite the summary every summary_interval new records (the original rule).
+        # 'validated': only when a record that passed the experience gate arrived since the last summary;
+        # on a plateau (bin packing pilot) interval summaries spent 14-16 of 100 calls restating no news.
+        if summary_trigger not in ('interval', 'validated'):
+            raise ValueError("summary_trigger must be 'interval' or 'validated'")
+        self.summary_trigger = summary_trigger
         if summary_interval < 1:
             raise ValueError('summary_interval must be positive')
         self.log_dir = Path(log_dir)
         self.log_dir.mkdir(parents=True, exist_ok=True)
-        if any((self.log_dir / f).exists() for f in ('trials.jsonl', 'candidates.jsonl')):
+        if any((self.log_dir / f).exists() for f in ('trials.jsonl', 'candidates.jsonl', 'gates.jsonl')):
             raise ValueError('use a fresh run directory; in-run resume is not supported')
         self.llm = llm if isinstance(llm, BudgetedLLM) else BudgetedLLM(llm, max_calls, self.log_dir / 'llm_trace.jsonl')
         self.evaluation = evaluation
         self.evaluator = SecureEvaluator(evaluation)
-        self.population = NichePopulation(pop_size, partitions, seed)
-        self.memory = ExperimentMemory(self.log_dir / 'trials.jsonl', memory_capacity,
-                                       experience_alpha, min_rel_improvement)
+        self.population = NichePopulation(pop_size, partitions, seed, dedup)
+        # A task may define the unit of the experience margin; otherwise it is relative to the parent's score.
+        self.memory = ExperimentMemory(self.log_dir / 'trials.jsonl', memory_capacity, experience_alpha,
+                                       min_rel_improvement, getattr(evaluation, 'relative_gain', None),
+                                       recall_unvalidated=constraints is not None)
         self.rng = random.Random(seed)
         self.operators = operators
         self.hypothesis_enabled = hypothesis_enabled
@@ -124,13 +215,39 @@ class HypoEvo:
         # and count as attempts, like EoH's and PartEvo's seed programs.
         self.initial_programs = list(initial_programs)
         self.attempts = self.valid = 0
+        self.explore = explore
+        self.trigger = ExploreTrigger() if explore else None
+        self.explore_rng = random.Random(seed + 1)  # separate stream: form draws do not shift parent selection
+        self.neutral_edits = deque(maxlen=5)  # concepts of recent children that behaved exactly like their parent
+        self.improved_at_call = 0  # LLM calls when the best last improved; seeds count as call 0
+        # Hard constraints (constraints.py; a Constraints object, None = off): the champion replaces population.best as
+        # the run's result, and gates.jsonl records every decision.
+        self.constraints = constraints
+        self.known = BestKnown(constraints.known if constraints else None)
+        self.champion = None
+        self.champion_evaluations = {}  # confirmation results of the champion, by block
+        self.failed_seeds = []
+        self.provisional = 0  # failures of the only member while no failure-free program exists
+        # While no champion exists, failures seen outside a member's own result (a repeat, the confirmation set), by
+        # id, and the ids measured on the whole confirmation set: what the run returns then is the member with the
+        # fewest failures over the same instances (_fallback), not the last stand-in (README §19.3).
+        self.extra_failures, self.confirm_measured = {}, set()
+        self.challenges = 0
+        self.gaps, self.gap_cache, self.last_was_counterexample = [], {}, False
+        if constraints:
+            evaluation.keep_solutions = True
+            self.confirm_names = list(constraints.confirm.instance_names) if constraints.confirm else []
+            self.confirm_evaluator = SecureEvaluator(constraints.confirm) if constraints.confirm else None
 
     def _summary(self, parents):
         if not self.memory_enabled:
             return ''
         mem = self.memory
-        if (mem.records and self.llm.remaining >= 2 and
-                (not mem.summary or mem.version - mem.summary_version >= self.summary_interval)):
+        if self.summary_trigger == 'validated':
+            due = mem.has_new_validated()
+        else:
+            due = not mem.summary or mem.version - mem.summary_version >= self.summary_interval
+        if mem.records and self.llm.remaining >= 2 and due:
             records = mem.retrieve([p.id for p in parents], 'summary', 8, self.include_failures)
             if records:
                 source_version = mem.version
@@ -142,26 +259,55 @@ class HypoEvo:
                     pass  # Keep previous summary; malformed output still consumes a call.
         return mem.summary
 
-    def _step(self, operator):
+    def _next_operator(self):
+        """The scheduled operator, or 'explore' with the trigger's reason (which then replaces it)."""
+        scheduled = self.operators[self.attempts % len(self.operators)]
+        if self.constraints and not self.last_was_counterexample and self._next_gap():
+            return 'counterexample', None
+        if self.trigger is None or not self.population.members:
+            return scheduled, None
+        reason = self.trigger.decide(self.llm.calls - self.improved_at_call)
+        return ('explore', reason) if reason else (scheduled, None)
+
+    def _step(self, operator, explore_reason=None):
         calls_before, tokens_before = self.llm.calls, self.llm.usage.get('total_tokens', 0)
-        parents = self.population.select(self.rng, cross=operator == 'cross')
+        form, extra, gap = None, [], None
+        self.last_was_counterexample = operator == 'counterexample'
+        if operator == 'counterexample':
+            gap = self._next_gap()
+            gap['attempts'] += 1
+            parents, extra = [self.champion], [('COUNTEREXAMPLE', self._counterexample(gap))]
+        elif operator == 'explore':
+            members = self.population.members
+            best = max(members, key=lambda x: x.score)
+            form, parents, extra = explore_parents(self.explore_rng.choice(FORMS[self.explore]), members, best,
+                                                   list(self.neutral_edits))
+        else:
+            parents = self.population.select(self.rng, cross=operator == 'cross')
         if not parents:
             operator = 'initialization'
         # Before feature niches exist, expand via random-parent reflection.
-        elif (self.population.partitions > 1 and not self.population.anchors
+        elif (operator not in ('explore', 'counterexample') and self.population.partitions > 1 and not self.population.anchors
               and 'reflection' in self.operators):
             operator = 'reflection'
         summary = self._summary(parents) if operator == 'summary' else ''
         evidence = self.memory.retrieve([p.id for p in parents], operator, 6, self.include_failures) if self.memory_enabled else []
+        if self.constraints and parents:
+            extra = [('PARENT 0, RESULT PER INSTANCE', profile(parents[0].result, self.known)), *extra]
         ctx = context(self.evaluation.task_description, self.evaluation.template_program,
-                      parents, evidence, summary)
+                      parents, evidence, summary, extra)
         self.attempts += 1
         child_id = self.attempts
-        hypothesis, proposal, code = None, '', ''
+        hypothesis, proposal, code, raw = None, '', '', ''
+        use_hypothesis = self.hypothesis_enabled and operator != 'counterexample'
         concept, eval_seconds = '', None
         metadata_errors = []
         result = {'score': None}
         try:
+            if operator == 'counterexample' and self.llm.remaining >= 2:
+                reply = self.llm.draw_sample(messages=diagnosis_prompt(ctx))
+                found = re.search(r'<diagnosis>(.*?)(?:</diagnosis>|$)', reply, flags=re.S)
+                proposal = 'DIAGNOSIS\n' + (found.group(1) if found else reply).strip()[:6000]
             if operator == 'reflection' and self.llm.remaining >= 2:
                 proposal = self.llm.draw_sample(messages=reflection_prompt(ctx, self.hypothesis_enabled))
                 if self.hypothesis_enabled:
@@ -173,8 +319,8 @@ class HypoEvo:
                     else:
                         proposal = '<hypothesis>' + json.dumps(asdict(hypothesis), ensure_ascii=False) + '</hypothesis>'
             response = self.llm.draw_sample(messages=generation_prompt(
-                ctx, operator, proposal, self.hypothesis_enabled))
-            if self.hypothesis_enabled and hypothesis is None:
+                ctx, form or operator, proposal, use_hypothesis, getattr(self.evaluation, 'allowed_modules', None)))
+            if use_hypothesis and hypothesis is None:
                 try:
                     hypothesis = parse_hypothesis(response)
                 except (ValueError, TypeError) as exc:
@@ -186,13 +332,11 @@ class HypoEvo:
                 concept = extract_tag(response, 'concept')
             except ValueError as exc:
                 metadata_errors.append('concept: ' + str(exc))
-                concept = 'Generated candidate (description omitted)'
-            blocks = re.findall(r'```(?:python)?\s*\n(.*?)```', response, flags=re.S)
-            if len(blocks) != 1:
-                raise ValueError('expected one Python code block')
-            code = validate_program(blocks[0], self.evaluation.template_program)
+                concept = NO_CONCEPT
+            raw = single_code_block(response)
+            code = gate(self.evaluation, raw)
             started = time.monotonic()
-            result = normalized_result(self.evaluator.evaluate_program(code))
+            result = self._evaluate(code, child_id)
             eval_seconds = time.monotonic() - started
             if result['score'] is not None:
                 self.valid += 1
@@ -205,37 +349,285 @@ class HypoEvo:
             result = {'score': None, 'error': f'{type(exc).__name__}: {exc}'}
         result['metadata'] = {
             'hypothesis_status': ('registered' if hypothesis else 'missing_or_invalid')
-                                  if self.hypothesis_enabled else 'disabled',
+                                  if use_hypothesis else 'disabled',
             'errors': metadata_errors,
         }
         self.memory.add(child_id=child_id, parents=parents, operator=operator,
                         hypothesis=hypothesis, child_code=code, result=result)
-        retained, niche = False, None
+        retained, niche, neutral, duplicate, child, closed = False, None, None, None, None, None
         if result['score'] is not None:
             child = Candidate(child_id, code, concept, result)
-            retained = self.population.register(child)
+            neutral = bool(parents) and child.behaviour == parents[0].behaviour
+            if neutral and concept != NO_CONCEPT:
+                self.neutral_edits.append(f'child {child_id} of parent {parents[0].id}: {concept[:300]}')
+            existing = self.population.find_duplicate(child)
+            duplicate = existing.id if existing else None
+            before = self.population.best.score if self.population.best else None
+            if gap is not None:
+                closed = self._closes(gap, result)
+            retained = self._admit(child, protect=bool(closed)) if self.constraints else self.population.register(child)
             niche = child.niche
+            if before is None or (self.population.best and self.population.best.score > before):
+                self.improved_at_call = self.llm.calls
+        if self.trigger is not None:
+            self.trigger.record(operator == 'explore', neutral)
         self._log(child_id, operator, parents, code, concept, result, retained, niche, evidence,
-                  self.memory.summary_version if summary else None, calls_before, tokens_before, eval_seconds)
+                  self.memory.summary_version if summary else None, calls_before, tokens_before, eval_seconds,
+                  explore_form=form, explore_reason=explore_reason, neutral=neutral, duplicate_of=duplicate,
+                  **({'gap': gap['instance'] if gap else None, 'gap_closed': closed} if self.constraints else {}))
+        if self.constraints:
+            self._enforce(child_id, code or raw, result, parents, child)
+
+    # --- Hard constraints (constraints.py) ---
+
+    def _evaluate(self, code, source, **kwargs):
+        result = normalized_result(self.evaluator.evaluate_program(code, **kwargs))
+        if self.constraints:
+            self.known.update(source, result)
+        return result
+
+    def _gate_log(self, gate_name, candidate_id, decision, **details):
+        with (self.log_dir / 'gates.jsonl').open('a', encoding='utf-8') as f:
+            f.write(json.dumps({'gate': gate_name, 'id': candidate_id, 'decision': decision, 'calls': self.llm.calls,
+                                **details}, ensure_ascii=False, allow_nan=False) + '\n')
+
+    def _admit(self, child, protect=False):
+        """G2: only a failure-free program enters. While none exists, the one with the fewest failures stands in as a
+        parent, alone, and leaves when the first failure-free program arrives."""
+        failed = failures(child.result)
+        if failed:
+            stand_in = not self.population.members or (self.provisional and len(failed) < self.provisional)
+            self._gate_log('G2', child.id, 'stand_in' if stand_in else 'rejected', failed=sorted(failed))
+            if not stand_in:
+                return False
+        else:
+            self._gate_log('G2', child.id, 'passed', instances=len(child.result.get('instances') or {}))
+        if failed or self.provisional:
+            self.population.members, self.population.best = [], None
+        self.provisional = len(failed)
+        return self.population.register(child, protect=protect)
+
+    def _evict(self, child):
+        self.population.members = [x for x in self.population.members if x is not child]
+        if self.population.best is child:
+            self.population.best = max(self.population.members, key=lambda x: x.score, default=None)
+
+    def _enforce(self, child_id, code, result, parents, child):
+        """After a child: send it back while it fails (G2, or a failure G4 finds), then let it challenge (G4)."""
+        for repair in range(self.constraints.repairs + 1):
+            problem = ''
+            if result['score'] is None or failures(result):
+                problem = failure_report(result)
+            elif child is not None:
+                problem = self._challenge(child)
+            if not problem or not code or repair == self.constraints.repairs or self.llm.remaining <= 0:
+                return
+            child_id, code, result, child = self._repair(child_id, code, problem, parents)
+
+    def _repair(self, failed_id, code, problem, parents):
+        calls_before, tokens_before = self.llm.calls, self.llm.usage.get('total_tokens', 0)
+        response = self.llm.draw_sample(messages=repair_prompt(
+            self.evaluation.task_description, self.evaluation.template_program, code, problem,
+            getattr(self.evaluation, 'allowed_modules', None)))
+        self.attempts += 1
+        child_id, fixed, raw, eval_seconds, child = self.attempts, '', '', None, None
+        try:
+            concept = extract_tag(response, 'concept')
+        except ValueError:
+            concept = NO_CONCEPT
+        try:
+            raw = single_code_block(response)
+            fixed = gate(self.evaluation, raw)
+            started = time.monotonic()
+            result = self._evaluate(fixed, child_id)
+            eval_seconds = time.monotonic() - started
+        except (ValueError, SyntaxError, TypeError) as exc:
+            result = {'score': None, 'error': f'{type(exc).__name__}: {exc}'}
+        result['metadata'] = {'hypothesis_status': 'disabled', 'errors': []}
+        self.memory.add(child_id=child_id, parents=parents, operator='repair', hypothesis=None, child_code=fixed,
+                        result=result)
+        retained, niche = False, None
+        if result['score'] is not None:
+            self.valid += 1
+            child = Candidate(child_id, fixed, concept, result)
+            retained, niche = self._admit(child), child.niche
+        self._log(child_id, 'repair', parents, fixed, concept, result, retained, niche, [], None, calls_before,
+                  tokens_before, eval_seconds, repair_of=failed_id)
+        return child_id, fixed or raw or code, result, child
+
+    def _challenge(self, child):
+        """G4. Returns '' or, when a repeat or the confirmation instances make the child fail, the failure report."""
+        champion = self.champion
+        if not any(x is child for x in self.population.members):
+            return ''
+        if champion is not None and child.score <= champion.score:
+            return ''
+        again = self._evaluate(child.code, child.id)
+        if again['score'] is None or failures(again):
+            if champion is None and all(x is child for x in self.population.members):
+                # The only member stays, as a stand-in with the failures the repeat showed: evicting it would let in
+                # any program, however many instances it fails.
+                count = len(failures(again)) if again['score'] is not None else len(child.result.get('instances') or {})
+                self.extra_failures[child.id] = self.extra_failures.get(child.id, 0) + count
+                self.provisional = max(1, count)
+                self._gate_log('G4', child.id, 'failed_on_repeat', failed=sorted(failures(again)), kept=True)
+            else:
+                self._gate_log('G4', child.id, 'failed_on_repeat', failed=sorted(failures(again)))
+                self._evict(child)
+            return failure_report(again)
+        first = child.score
+        child.result = merge(child.result, again)
+        if champion is not None and child.score <= champion.score:
+            self._gate_log('G4', child.id, 'not_better_on_average', first=first, mean=child.score, champion=champion.id,
+                           champion_score=champion.score)
+            return ''
+        evaluations, decision = {}, {'replace': True, 'reason': 'first' if champion is None else 'mean_search_score'}
+        if self.confirm_evaluator is not None:
+            size = min(self.constraints.confirm_block, len(self.confirm_names))
+            start = self.challenges * size % len(self.confirm_names)
+            self.challenges += 1
+            block = tuple((self.confirm_names * 2)[start:start + size])
+            measure = lambda code, names: normalized_result(self.confirm_evaluator.evaluate_program(code, instances=list(names)))
+            result = evaluations[block] = measure(child.code, block)
+            if champion is None:
+                clean = result['score'] is not None and not failures(result)
+                decision = {'replace': clean, 'reason': 'first' if clean else 'challenger_failed'}
+            else:
+                if block not in self.champion_evaluations:
+                    self.champion_evaluations[block] = measure(champion.code, block)
+                decision = verdict(self.champion_evaluations[block], result, self.constraints.alpha)
+            # A champion is failure-free on every confirmation instance, not only on the block it was compared on.
+            # Without a champion the rest is measured after a failure too, so failing programs have comparable counts.
+            rest = [n for n in self.confirm_names if n not in block]
+            failed_count = confirm_failure_count(result, block)
+            if rest and (decision['replace'] or champion is None):
+                others = measure(child.code, rest)
+                failed_count += confirm_failure_count(others, rest)
+                if others['score'] is None or failures(others):
+                    if decision['replace']:
+                        result = others
+                    decision = {'replace': False, 'reason': 'challenger_failed'}
+            if decision['reason'] == 'challenger_failed':
+                if champion is None:
+                    # Kept: it fails no search instance, so it is a better parent than any stand-in, and it may be the
+                    # run's result (_fallback). Evicting it once emptied the population for a worse program (§19.3).
+                    self.extra_failures[child.id] = self.extra_failures.get(child.id, 0) + failed_count
+                    self.confirm_measured.add(child.id)
+                    self._gate_log('G4', child.id, 'failed_on_confirmation', failed=sorted(failures(result)),
+                                   confirm_failures=failed_count, kept=True)
+                else:
+                    self._gate_log('G4', child.id, 'failed_on_confirmation', failed=sorted(failures(result)))
+                    self._evict(child)
+                return failure_report(result)
+        self._gate_log('G4', child.id, 'new_champion' if decision['replace'] else 'kept_champion', first=first,
+                       mean=child.score, champion=champion.id if champion else None, **decision)
+        if decision['replace']:
+            self.champion, self.champion_evaluations = child, evaluations
+            self.improved_at_call = self.llm.calls
+            # Members kept without a champion leave once one exists, as they would have when they failed.
+            for x in [x for x in self.population.members if self.extra_failures.get(x.id)]:
+                self._evict(x)
+        return ''
+
+    def _fallback(self):
+        """The run's result when no champion exists: the member with the fewest failures over the search instances and
+        the whole confirmation set, then the higher search score. Members not yet measured there are measured now, without
+        LLM calls. A single member, or no confirmation set, leaves the population's best."""
+        members = self.population.members
+        if len(members) < 2 or self.confirm_evaluator is None:
+            return self.population.best
+        for x in members:
+            if x.id not in self.confirm_measured:
+                r = normalized_result(self.confirm_evaluator.evaluate_program(x.code, instances=list(self.confirm_names)))
+                self.extra_failures[x.id] = self.extra_failures.get(x.id, 0) + \
+                    confirm_failure_count(r, self.confirm_names)
+                self.confirm_measured.add(x.id)
+        total = {x.id: len(failures(x.result)) + self.extra_failures.get(x.id, 0) for x in members}
+        pick = min(members, key=lambda x: (total[x.id], -x.score))
+        self._gate_log('G4', pick.id, 'fallback', failures=total)
+        return pick
+
+    def _next_gap(self):
+        """G3: the champion's next structural gap, looked for again when a better solution became known."""
+        c = self.constraints
+        if self.champion is None:
+            return None
+        found = self.known.gaps(self.champion.result, c.gap)
+        key = lambda g: (self.champion.id, g['instance'], round(g['best_score'], 6))
+        new = [g for g in found if key(g) not in self.gap_cache]
+        if new:
+            probe = normalized_result(self.evaluator.evaluate_program(
+                self.champion.code, instances=[g['instance'] for g in new], limit_scale=c.probe_scale))
+            for g in mark_stuck(new, probe):
+                # A solution the program found itself, in another run, is not one its rules exclude.
+                g['own'] = self._own(self.known.best[g['instance']])
+                g['stuck'] = g['stuck'] and not g['own']
+                self.gap_cache[key(g)] = {**g, 'attempts': 0}
+                self._gate_log('G3', self.champion.id, 'structural_gap' if g['stuck'] else 'search_limited',
+                               **{k: v for k, v in g.items() if k != 'own_solution'})
+        self.gaps = [self.gap_cache[key(g)] for g in found]
+        usable = [g for g in self.gaps if g['stuck'] and g['attempts'] < c.gap_attempts]
+        # A gap with a better solution to show first, then the fewest attempts, then the largest gap.
+        return min(usable, key=lambda g: (not self._shows_solution(g), g['attempts'], g['score'] - g['best_score']),
+                   default=None)
+
+    def _own(self, best):
+        return best['source'] == self.champion.id or \
+            best.get('program') == hashlib.sha256(self.champion.code.encode()).hexdigest()
+
+    def _text(self, value):
+        text = None if value is None else value if isinstance(value, str) else json.dumps(value, separators=(',', ':'))
+        return text if text and len(text) <= self.constraints.max_example_chars else None
+
+    def _shows_solution(self, gap):
+        return bool(self._text(self.known.best[gap['instance']].get('solution')) and
+                    self._text(self.evaluation.instance_text(gap['instance'])))
+
+    def _counterexample(self, gap):
+        shown = self._shows_solution(gap)
+        return counterexample_text(gap, self._text(self.evaluation.instance_text(gap['instance'])),
+                                   self._text(self.known.best[gap['instance']].get('solution')) if shown else None,
+                                   self._text(gap['own_solution']) if shown else None)
+
+    def _closes(self, gap, result):
+        """The counterexample's acceptance test: the instance now reaches the better solution's score."""
+        run = (result.get('instances') or {}).get(gap['instance'])
+        closed = bool(run and run['status'] == 'ok' and not failures(result)
+                      and run['score'] >= gap['best_score'] - self.constraints.gap)
+        self._gate_log('G3', self.attempts, 'gap_closed' if closed else 'gap_open', instance=gap['instance'],
+                       score=run['score'] if run else None, best_score=gap['best_score'], attempt=gap['attempts'])
+        return closed
+
+    def _first_champion(self):
+        """The best seed that also passes G4's repeat and confirmation; one that fails there is sent back for repair."""
+        for seed in sorted(self.population.members, key=lambda x: x.score, reverse=True):
+            if self.champion is None and self.llm.remaining > 0:
+                self._enforce(seed.id, seed.code, seed.result, [], seed)
+        # Seeds that failed are worth a repair only while the population is too small to split into niches.
+        for seed in self.failed_seeds:
+            if len(self.population.members) < self.population.partitions and self.llm.remaining > 0:
+                self._enforce(seed.id, seed.code, seed.result, [], seed)
 
     def _register_initial_programs(self):
         for concept, code in self.initial_programs:
             self.attempts += 1
-            code = validate_program(code, self.evaluation.template_program)
+            code = gate(self.evaluation, code)
             started = time.monotonic()
-            result = normalized_result(self.evaluator.evaluate_program(code))
+            result = self._evaluate(code, self.attempts)
             eval_seconds = time.monotonic() - started
             retained, niche = False, None
             if result['score'] is not None:
                 self.valid += 1
                 seed = Candidate(self.attempts, code, concept, result)
-                retained = self.population.register(seed)
+                retained = self._admit(seed) if self.constraints else self.population.register(seed)
+                if self.constraints and failures(result) and not any(x is seed for x in self.population.members):
+                    self.failed_seeds.append(seed)
                 niche = seed.niche
             self._log(self.attempts, 'seed', [], code, concept, result, retained, niche, [], None,
                       self.llm.calls, self.llm.usage.get('total_tokens', 0), eval_seconds)
 
     def _log(self, child_id, operator, parents, code, concept, result, retained, niche, evidence,
-             summary_version_used, calls_before, tokens_before, eval_seconds):
+             summary_version_used, calls_before, tokens_before, eval_seconds, **diagnostics):
         # Diagnostic fields are observational only; they never feed back into search.
         with (self.log_dir / 'candidates.jsonl').open('a', encoding='utf-8') as f:
             f.write(json.dumps({'id': child_id, 'operator': operator, 'parent_ids': [p.id for p in parents],
@@ -249,7 +641,8 @@ class HypoEvo:
                                 'step_tokens': self.llm.usage.get('total_tokens', 0) - tokens_before,
                                 'total_tokens': self.llm.usage.get('total_tokens', 0),
                                 'eval_seconds': eval_seconds,
-                                'best_score': self.population.best.score if self.population.best else None},
+                                'best_score': self.population.best.score if self.population.best else None,
+                                **diagnostics},
                                ensure_ascii=False, allow_nan=False) + '\n')
         with (self.log_dir / 'population.jsonl').open('a', encoding='utf-8') as f:
             f.write(json.dumps({'after_id': child_id, 'calls': self.llm.calls,
@@ -259,24 +652,33 @@ class HypoEvo:
                                allow_nan=False) + '\n')
 
     def run(self):
+        register = self._admit if self.constraints else self.population.register
         if self.initial_candidate is not None:
-            self.population.register(self.initial_candidate)
+            register(self.initial_candidate)
         self._register_initial_programs()
         if not self.population.members:
-            code = validate_program(self.evaluation.template_program, self.evaluation.template_program)
-            result = normalized_result(self.evaluator.evaluate_program(code))
+            code = gate(self.evaluation, self.evaluation.template_program)
+            result = self._evaluate(code, 0)
             if result['score'] is not None:
-                self.population.register(Candidate(0, code, 'Task template', result))
+                register(Candidate(0, code, 'Task template', result))
         try:
+            if self.constraints:
+                self._first_champion()
             while self.llm.remaining > 0:
-                self._step(self.operators[self.attempts % len(self.operators)])
+                self._step(*self._next_operator())
         except BudgetExhausted:
             pass
+        best = self.champion or (self._fallback() if self.constraints else self.population.best)
         state = {'attempts': self.attempts, 'valid': self.valid, 'llm_calls': self.llm.calls,
                  'stop_reason': self.llm.stop_reason or 'budget_exhausted',
                  'active_partitions': self.population.active_partitions,
                  'population': [asdict(x) for x in self.population.members],
-                 'best': asdict(self.population.best) if self.population.best else None,
-                 'summary': self.memory.summary, 'summary_version': self.memory.summary_version}
+                 'best': asdict(best) if best else None,
+                 'summary': self.memory.summary, 'summary_version': self.memory.summary_version,
+                 'dedup': self.population.dedup, 'explore': self.explore,
+                 'explore_steps': self.trigger.explores if self.trigger else 0}
+        if self.constraints:
+            state.update(champion=self.champion.id if self.champion else None, challenges=self.challenges,
+                         known={n: {k: v for k, v in b.items() if k != 'solution'} for n, b in self.known.best.items()})
         (self.log_dir / 'state.json').write_text(json.dumps(state, ensure_ascii=False, indent=2, allow_nan=False))
-        return self.population.best
+        return best

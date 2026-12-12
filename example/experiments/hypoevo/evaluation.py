@@ -42,7 +42,7 @@ def integer_action(value):
 
 class RoutingEvaluation(Evaluation):
     def __init__(self, task='tsp', size=50, instances=16, seed=2024,
-                 capacity=40, timeout=30, split='search', detailed=True):
+                 capacity=40, timeout=30, split='search', detailed=True, probe_every=None):
         if task not in ('tsp', 'cvrp') or size < 3 or instances < 1 or capacity < 9:
             raise ValueError('invalid routing configuration')
         # Read the upstream literal task definitions without importing its
@@ -70,6 +70,9 @@ class RoutingEvaluation(Evaluation):
                          exec_code=False)
         self.task, self.size, self.instances = task, size, instances
         self.seed, self.capacity, self.split, self.detailed = seed, capacity, split, detailed
+        # Behaviour probe: with probe_every=k the result also carries the routes built on instances 0, k, 2k, ...
+        # (`probe_tours`), for behaviour-based niching. Scores and protocol_id do not change.
+        self.probe_every = probe_every
         config = {'version': 1, 'task': task, 'size': size, 'instances': instances,
                   'seed': seed, 'capacity': capacity, 'split': split}
         self.protocol_id = hashlib.sha256(json.dumps(config, sort_keys=True).encode()).hexdigest()
@@ -95,7 +98,8 @@ class RoutingEvaluation(Evaluation):
         result.flags.writeable = False
         return result
 
-    def run_instance(self, fn, distance, demands):
+    def run_instance(self, fn, distance, demands, routes=None):
+        """Minus the route length; the route is appended to `routes` when given."""
         remaining = set(range(1, len(distance)))
         current, capacity = 0, self.capacity
         route = [0]
@@ -140,7 +144,17 @@ class RoutingEvaluation(Evaluation):
         length = float(sum(distance[a, b] for a, b in zip(route, route[1:])))
         if not np.isfinite(length) or length <= 0:
             raise ValueError('nonfinite or nonpositive tour cost')
+        if routes is not None:
+            routes.append([int(n) for n in route])
         return -length
+
+    def probes(self, i, probe):
+        return probe if probe is not None and i % self.probe_every == 0 else None
+
+    def with_probe(self, result, probe):
+        if probe is not None and result['score'] is not None:
+            result['probe_tours'] = probe
+        return result
 
     def evaluate_program(self, program_str, callable_func=None, **kwargs):
         scores = {}
@@ -148,14 +162,16 @@ class RoutingEvaluation(Evaluation):
             code = validate_program(program_str, self.template_program)
             # Fresh globals and seeds per instance prevent cross-instance state leakage.
             entry = next(n.name for n in ast.parse(code).body if isinstance(n, ast.FunctionDef))
+            probe = [] if self.probe_every else None
             for i, (distance, demands) in enumerate(self.data):
                 np.random.seed(self.seed + i)
                 random.seed(self.seed + i)
                 scope = {}
                 exec(code, scope)
-                scores[f'{self.protocol_id}:{i}'] = self.run_instance(scope[entry], distance, demands)
-            result = {'score': float(np.mean(list(scores.values()))),
-                      'instance_scores': scores, 'protocol_id': self.protocol_id}
+                scores[f'{self.protocol_id}:{i}'] = self.run_instance(scope[entry], distance, demands,
+                                                                      self.probes(i, probe))
+            result = self.with_probe({'score': float(np.mean(list(scores.values()))),
+                                      'instance_scores': scores, 'protocol_id': self.protocol_id}, probe)
         except Exception as exc:
             result = {'score': None, 'instance_scores': scores, 'protocol_id': self.protocol_id,
                       'error': f'{type(exc).__name__}: {exc}'}
@@ -169,8 +185,9 @@ class TSPSetEvaluation(RoutingEvaluation):
     construction is RoutingEvaluation's TSP one; an instance scores -gap, and the score is the mean."""
     DATA = Path(__file__).resolve().parent / 'seeds/tsp_eohs.json'
 
-    def __init__(self, split='search', timeout=120, detailed=True):
-        super().__init__(task='tsp', size=3, instances=1, seed=0, timeout=timeout, split=split, detailed=detailed)
+    def __init__(self, split='search', timeout=120, detailed=True, probe_every=None):
+        super().__init__(task='tsp', size=3, instances=1, seed=0, timeout=timeout, split=split, detailed=detailed,
+                         probe_every=probe_every)
         raw = self.DATA.read_bytes()
         rows = json.loads(raw)[split]
         self.data, self.lkh, self.sizes = [], [], []
@@ -182,22 +199,31 @@ class TSPSetEvaluation(RoutingEvaluation):
         config = {'version': 1, 'task': 'tsp_eohs', 'split': split, 'data_sha256': hashlib.sha256(raw).hexdigest()}
         self.protocol_id = hashlib.sha256(json.dumps(config, sort_keys=True).encode()).hexdigest()
 
+    @staticmethod
+    def relative_gain(parent_score, child_score):
+        """Relative tour-length reduction, the unit of HypoEvo's experience margin (as on budget150).
+        An instance scores -gap, so its tour is LKH * (1 - score); a gap-relative margin would admit
+        gains near 0.1% of tour length."""
+        return (child_score - parent_score) / (1 - parent_score)
+
     def evaluate_program(self, program_str, callable_func=None, **kwargs):
         scores = {}
         try:
             code = validate_program(program_str, self.template_program)
             entry = next(n.name for n in ast.parse(code).body if isinstance(n, ast.FunctionDef))
+            probe = [] if self.probe_every else None
             for i, ((distance, _), length) in enumerate(zip(self.data, self.lkh)):
                 np.random.seed(i)
                 random.seed(i)
                 scope = {}
                 exec(code, scope)
-                tour = -self.run_instance(scope[entry], distance, None)
+                tour = -self.run_instance(scope[entry], distance, None, self.probes(i, probe))
                 scores[f'{self.protocol_id}:{i:03d}'] = -(tour - length) / length
             gaps = -np.array(list(scores.values()))
-            result = {'score': float(-gaps.mean()), 'instance_scores': scores, 'protocol_id': self.protocol_id,
-                      'gap_by_size': {int(n): float(gaps[np.array(self.sizes) == n].mean()) for n in sorted(set(self.sizes))}
-                      if self.split == 'test' else None}
+            result = self.with_probe(
+                {'score': float(-gaps.mean()), 'instance_scores': scores, 'protocol_id': self.protocol_id,
+                 'gap_by_size': {int(n): float(gaps[np.array(self.sizes) == n].mean()) for n in sorted(set(self.sizes))}
+                 if self.split == 'test' else None}, probe)
         except Exception as exc:
             result = {'score': None, 'instance_scores': scores, 'protocol_id': self.protocol_id,
                       'error': f'{type(exc).__name__}: {exc}'}

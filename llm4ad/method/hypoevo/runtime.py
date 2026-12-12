@@ -52,7 +52,8 @@ class BudgetedLLM(LLM):
                 for k, v in usage.items():
                     if isinstance(v, (int, float)):
                         self.usage[k] = self.usage.get(k, 0) + v
-            record.update(status='completed', response=response, usage=usage)
+            record.update(status='completed', response=response, usage=usage,
+                          finish_reason=getattr(self.delegate, 'last_finish_reason', None))
             return response
         except Exception as exc:
             self.failures += 1

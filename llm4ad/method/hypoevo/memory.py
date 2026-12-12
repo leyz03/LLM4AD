@@ -72,7 +72,13 @@ def hodges_lehmann(values):
     return median((values[i] + values[j]) / 2 for i in range(len(values)) for j in range(i, len(values)))
 
 
-def paired_evidence(parent, child, tolerance=1e-9, margin=0.005):
+def relative_to_parent(parent_score, child_score):
+    """Default unit of the margin: the paired change over the parent's magnitude. A routing
+    score is minus the route length, so this is the relative route-length reduction."""
+    return (child_score - parent_score) / abs(parent_score)
+
+
+def paired_evidence(parent, child, tolerance=1e-9, margin=0.005, relative_gain=relative_to_parent):
     if child.get('score') is None:
         return {'status': 'invalid_child', 'delta': None, 'instance_deltas': []}
     if parent is None:
@@ -91,10 +97,12 @@ def paired_evidence(parent, child, tolerance=1e-9, margin=0.005):
                 'wins': sum(d > tolerance for d in deltas),
                 'losses': sum(d < -tolerance for d in deltas),
                 'scope': 'paired search instances; mechanism not causally verified'}
-    parents = [float(a[k]) for k in sorted(a)]
-    if status == 'improved' and all(parents):
+    if status == 'improved':
         # Relative gains keep instances of different cost scales comparable.
-        rel = [d / abs(x) for d, x in zip(deltas, parents)]
+        try:
+            rel = [relative_gain(float(a[k]), float(b[k])) for k in sorted(a)]
+        except ZeroDivisionError:
+            return evidence
         evidence.update(rel_effect=hodges_lehmann(rel), margin=margin,
                         p_value=wilcoxon_greater_p([r - margin for r in rel]))
     return evidence
@@ -106,23 +114,27 @@ def passes_gate(evidence, alpha=0.05):
 
 
 class ExperimentMemory:
-    def __init__(self, path: Path, capacity=128, alpha=0.05, min_rel_improvement=0.005):
+    def __init__(self, path: Path, capacity=128, alpha=0.05, min_rel_improvement=0.005, relative_gain=None,
+                 recall_unvalidated=False):
         if capacity < 1:
             raise ValueError('memory capacity must be positive')
         if not 0 < alpha <= 1 or min_rel_improvement < 0:
             raise ValueError('gate needs 0 < alpha <= 1 and min_rel_improvement >= 0')
         self.alpha, self.min_rel_improvement = alpha, min_rel_improvement
+        self.relative_gain = relative_gain or relative_to_parent
+        self.recall_unvalidated = recall_unvalidated
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self.records = deque(maxlen=capacity)
         self.version = 0
         self.summary = ''
         self.summary_version = -1
+        self.validated_version = -1  # version right after the latest validated record was added
 
     def add(self, *, child_id, parents, operator, hypothesis, child_code, result, error=None):
         parent = parents[0] if parents else None
         evidence = paired_evidence(parent.result if parent else None, result,
-                                   margin=self.min_rel_improvement)
+                                   margin=self.min_rel_improvement, relative_gain=self.relative_gain)
         record = {
             'id': child_id, 'parent_ids': [p.id for p in parents], 'operator': operator,
             'hypothesis': asdict(hypothesis) if hypothesis else None,
@@ -143,11 +155,20 @@ class ExperimentMemory:
             f.write(json.dumps(record, ensure_ascii=False, allow_nan=False) + '\n')
         self.records.append(record)
         self.version += 1
+        if record['validated']:
+            self.validated_version = self.version
         return record
 
+    def has_new_validated(self):
+        """A validated record arrived after the records the current summary was written from."""
+        return self.validated_version > self.summary_version
+
     def retrieve(self, parent_ids=(), operator='', limit=6, include_failures=True):
-        # Ungated improvements stay in the ledger but are not recalled as experience.
-        pool = [r for r in self.records if r['evidence']['status'] != 'improved' or r['validated']]
+        # Ungated improvements stay in the ledger but are not recalled as experience. With recall_unvalidated they
+        # are, carrying validated=false: where the gate cannot open (fewer than 5 instances) the rule left the model
+        # with regressions only (docs/frontieror/README.md §15.1).
+        pool = [r for r in self.records
+                if r['evidence']['status'] != 'improved' or r['validated'] or self.recall_unvalidated]
         if not include_failures:
             pool = [r for r in pool if r['evidence']['status'] not in {'regressed', 'invalid_child'}]
         parent_ids = set(parent_ids)
@@ -167,8 +188,12 @@ class ExperimentMemory:
                 break
             if r not in chosen:
                 chosen.append(r)
-        # Diffs and raw programs remain on disk; retrieval has bounded text size.
-        return [{k: v for k, v in r.items() if k != 'code_diff'} for r in chosen]
+        # Diffs, raw programs and per-instance deltas remain on disk; retrieval has bounded text size.
+        # Prompts get the paired summary (delta, wins, losses, p_value, rel_effect): 128 deltas per
+        # record made up half of each prompt on tsp_eohs (cancelled job 40908362).
+        return [{**{k: v for k, v in r.items() if k != 'code_diff'},
+                 'evidence': {k: v for k, v in r['evidence'].items() if k != 'instance_deltas'}}
+                for r in chosen]
 
     def update_summary(self, text, source_version):
         if text.strip():

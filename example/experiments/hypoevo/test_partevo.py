@@ -65,10 +65,10 @@ class Recorder:
         pass
 
 
-def run_partevo(**kwargs):
+def run_partevo(probe_every=None, **kwargs):
     random.seed(0)
     np.random.seed(0)
-    task = RoutingEvaluation(task='tsp', size=20, instances=4, seed=7, timeout=20)
+    task = RoutingEvaluation(task='tsp', size=20, instances=4, seed=7, timeout=20, probe_every=probe_every)
     recorder = Recorder()
     method = PartEvo(llm=PartEvoFakeLLM(task.template_program), evaluation=task, profiler=recorder,
                      max_sample_nums=48, max_generations=None, pop_size=8, partition_number=2, **kwargs)
@@ -163,3 +163,106 @@ def test_individual_feature_raises_when_codebleu_always_fails(monkeypatch):
     pop = [Evoind(function=TextFunctionProgramConverter.text_to_function(c)) for c in CODES]
     with pytest.raises(RuntimeError, match='CodeBLEU failed on all 3 pairs'):
         clustermanager.individual_feature(pop, feature_type=('ast',))
+
+
+def test_probe_tours_leave_scores_unchanged():
+    plain = RoutingEvaluation(task='tsp', size=20, instances=4, seed=7)
+    probed = RoutingEvaluation(task='tsp', size=20, instances=4, seed=7, probe_every=2)
+    code = plain.baseline_program()
+    a, b = plain.evaluate_program(code), probed.evaluate_program(code)
+    assert a['score'] == b['score'] and 'probe_tours' not in a
+    tours = b['probe_tours']
+    assert len(tours) == 2 and all(t[0] == t[-1] == 0 and sorted(t[:-1]) == list(range(20)) for t in tours)
+
+
+def test_tour_similarity_is_edge_jaccard():
+    from types import SimpleNamespace
+    from llm4ad.method.partevo.behaviour import tour_similarity
+    a = SimpleNamespace(behaviour=[[0, 1, 2, 3, 0]])
+    b = SimpleNamespace(behaviour=[[0, 3, 2, 1, 0]])  # same cycle reversed
+    c = SimpleNamespace(behaviour=[[0, 2, 1, 3, 0]])  # shares edges 1-2 and 3-0 with a
+    assert tour_similarity(a, b) == 1.0
+    assert tour_similarity(a, c) == pytest.approx(2 / 6)
+    with pytest.raises(ValueError, match='probe tours'):
+        tour_similarity(a, SimpleNamespace(behaviour=None))
+
+
+def test_tour_feature_clusters_on_behaviour_and_logs_it(tmp_path):
+    import json
+    pool, _ = run_partevo(probe_every=2, feature_used=('tour',), niche_log_path=str(tmp_path / 'niches.jsonl'))
+    assert pool.is_initialized
+    events = [json.loads(l) for l in (tmp_path / 'niches.jsonl').read_text().splitlines()]
+    init = events[0]
+    assert init['feature_type'] == ['tour']
+    tour = np.array(init['tour_similarity'])
+    assert np.allclose(tour, tour.T) and np.allclose(np.diag(tour), 1)
+    offspring = [e for e in events if e['event'] == 'offspring']
+    assert offspring and all(e['tour_similarity'] is not None for e in offspring)
+
+
+def test_tour_feature_without_probe_fails_loudly():
+    # Registration catches everything else; a niching failure must still stop the run.
+    from llm4ad.method.partevo.clustermanager import NichingError
+    with pytest.raises(NichingError, match='probe tours'):
+        run_partevo(feature_used=('tour',))
+
+
+def test_recluster_repartitions_members_and_keeps_niche_ids(tmp_path):
+    import json
+    pool, _ = run_partevo(probe_every=2, feature_used=('tour',), recluster_every=6,
+                          niche_log_path=str(tmp_path / 'niches.jsonl'))
+    events = [json.loads(l) for l in (tmp_path / 'niches.jsonl').read_text().splitlines()]
+    reclusters = [e for e in events if e['event'] == 'recluster']
+    assert reclusters, 'no recluster happened'
+    for e in reclusters:
+        before = {m for ms in e['before'].values() for m in ms}
+        after = {m for n in e['niches'].values() for m in n['members']}
+        # Every member is kept or reported as dropped by niche capacity; ids are the old niche ids.
+        assert after | set(e['dropped']) == before and not after & set(e['dropped'])
+        assert set(e['mapping'].values()) == set(map(int, e['before'])) == set(map(int, e['niches']))
+        assert all(n['size'] <= 8 for n in e['niches'].values())
+    # Offspring logged after a recluster are compared with the new membership.
+    members = None
+    for e in events:
+        if e['event'] == 'offspring' and members is not None:
+            assert {c: set(map(int, d)) for c, d in e['similarity'].items()} == members
+        members = {c: set(n['members']) for c, n in e['niches'].items()}
+    for c_id, unit in pool.cluster_units.items():
+        assert all(ind.cluster_id == c_id for ind in unit.population)
+
+
+def test_recluster_matches_niche_ids_by_overlap():
+    """A partition that only renames clusters must keep every member in its niche."""
+    from llm4ad.method.partevo import clustermanager as cm
+    pool, _ = run_partevo(probe_every=2, feature_used=('tour',))
+    before = {c: {ind.function.sample_num for ind in u.population} for c, u in pool.cluster_units.items()}
+    owner = {n: c for c, ns in before.items() for n in ns}
+    # Feature = one-hot of the current niche, so KMeans recovers it up to a label permutation.
+    original = cm.individual_feature
+
+    def niche_onehot(inds, **kwargs):
+        for ind in inds:
+            ind.set_feature(np.eye(len(before))[sorted(before).index(owner[ind.function.sample_num])] * 10)
+    cm.individual_feature = niche_onehot
+    try:
+        pool.recluster()
+    finally:
+        cm.individual_feature = original
+    after = {c: {ind.function.sample_num for ind in u.population} for c, u in pool.cluster_units.items()}
+    assert after == before
+
+
+def test_recluster_keeps_each_niche_operator_cycle():
+    """recluster() must not restart the re/se/cn/lge cycle: restarting starved lge in the 2026-11-26 B2 run."""
+    pool, _ = run_partevo(probe_every=2, feature_used=('tour',))
+    ops = len(pool.intra_cluster_operators)
+    import itertools
+    for unit in pool.cluster_units.values():
+        unit._intra_operators_iterator = itertools.cycle(pool.intra_cluster_operators)
+        next(unit._intra_operators_iterator)  # one step into the cycle
+    expected = {c: pool.intra_cluster_operators[1 % ops] for c in pool.cluster_units}
+    pool.cluster_units[next(iter(pool.cluster_units))].cumulative_Non_improvement_count = 7
+    stalled = next(iter(pool.cluster_units))
+    pool.recluster()
+    assert {c: next(u._intra_operators_iterator) for c, u in pool.cluster_units.items()} == expected
+    assert pool.cluster_units[stalled].cumulative_Non_improvement_count == 7

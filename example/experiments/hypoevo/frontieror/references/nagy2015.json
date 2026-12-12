@@ -1,0 +1,18 @@
+{
+  "slug": "nagy2015",
+  "source": "Gurobi solutions of the public instances in the FrontierOR dataset (huggingface.co/datasets/frontieror/FrontierOR, tasks/nagy2015/gurobi_solution), for instance files byte-identical to the local ones; objectives re-computed by the problem's checker. A local stand-in for the challenge's unpublished frozen reference.",
+  "references": {
+    "large_instance_1": 13986.0,
+    "tiny_instance": 948.0
+  },
+  "gurobi": {
+    "large_instance_1": {
+      "gurobi_status": "time_limit",
+      "mip_gap": 0.18876018876018877
+    },
+    "tiny_instance": {
+      "gurobi_status": "optimal",
+      "mip_gap": 0.0
+    }
+  }
+}

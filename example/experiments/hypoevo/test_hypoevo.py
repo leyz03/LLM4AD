@@ -100,6 +100,10 @@ def test_gate_requires_confidence_that_relative_gain_exceeds_margin(tmp_path):
     assert [r['validated'] for r in mem.records] == [False, True, False, False, True]
     assert len(mem.path.read_text().splitlines()) == 5  # ledger keeps every attempt
     assert {r['id'] for r in mem.retrieve([0], 'reflection')} == {2, 4, 5}
+    # Prompts get the paired summary; per-instance deltas stay in the ledger and in memory.
+    recalled = mem.retrieve([0], 'reflection')[0]['evidence']
+    assert 'instance_deltas' not in recalled and {'wins', 'losses', 'delta'} <= set(recalled)
+    assert len(mem.records[1]['evidence']['instance_deltas']) == 16
     assert mem.records[2]['evidence']['p_value'] == 1.0
     assert mem.records[1]['evidence']['rel_effect'] == pytest.approx(0.1)
     assert 'p_value' not in mem.records[3]['evidence']
@@ -322,3 +326,35 @@ def test_metadata_failure_does_not_hide_code_outcome(tmp_path, operator, broken_
     assert method.valid == (0 if broken_code else 1)
     assert len(evaluated) == (1 if broken_code else 2)  # baseline plus valid child
     assert (record['evidence']['status'] == 'invalid_child') == broken_code
+
+
+def test_validated_summary_trigger_waits_for_gated_evidence(tmp_path):
+    mem = ExperimentMemory(tmp_path / 'trials.jsonl')
+    parent = Candidate(0, 'parent', 'p', outcome([-10] * 8))
+    mem.add(child_id=1, parents=[parent], operator='reflection', hypothesis=None, child_code='a',
+            result=outcome([-10] * 8))
+    assert not mem.has_new_validated()  # unchanged is not validated evidence
+    mem.add(child_id=2, parents=[parent], operator='reflection', hypothesis=None, child_code='b',
+            result=outcome([-9] * 8))  # 10% better on all 8 instances: passes the gate
+    assert mem.records[-1]['validated'] and mem.has_new_validated()
+    mem.update_summary('written from both records', mem.version)
+    assert not mem.has_new_validated()
+
+
+@pytest.mark.parametrize('trigger,expect_summaries', [('interval', True), ('validated', False)])
+def test_summary_calls_follow_the_trigger(tmp_path, trigger, expect_summaries):
+    evaluator = RoutingEvaluation('tsp', size=5, instances=1)
+    base = Candidate(0, evaluator.baseline_program(), 'seed', outcome([-5]))
+    method = HypoEvo(FakeLLM(evaluator), evaluator, tmp_path, max_calls=6, partitions=1,
+                     operators=('summary',), summary_interval=1, initial_candidate=base,
+                     summary_trigger=trigger)
+    method.evaluator.evaluate_program = lambda code: outcome([-5])  # every child unchanged: nothing validated
+    method.run()
+    trace = [json.loads(s) for s in (tmp_path / 'llm_trace.jsonl').read_text().splitlines()]
+    summaries = sum('Summarize empirical' in r['messages'][0]['content'] for r in trace)
+    assert (summaries > 0) == expect_summaries
+    assert len(trace) == 6
+
+
+def test_hypoevo_vsum_variant_sets_the_validated_trigger():
+    assert VARIANTS['hypoevo_vsum'] == {'summary_trigger': 'validated'}

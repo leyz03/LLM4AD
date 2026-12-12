@@ -1,0 +1,18 @@
+{
+  "slug": "cordeau2006",
+  "source": "Gurobi solutions of the public instances in the FrontierOR dataset (huggingface.co/datasets/frontieror/FrontierOR, tasks/cordeau2006/gurobi_solution), for instance files byte-identical to the local ones; objectives re-computed by the problem's checker. A local stand-in for the challenge's unpublished frozen reference.",
+  "references": {
+    "large_instance_3": 243.7504446741127,
+    "tiny_instance": 313.18494346405316
+  },
+  "gurobi": {
+    "large_instance_3": {
+      "gurobi_status": 2,
+      "mip_gap": 0.0
+    },
+    "tiny_instance": {
+      "gurobi_status": 2,
+      "mip_gap": 0.0
+    }
+  }
+}

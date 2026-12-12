@@ -70,8 +70,10 @@ class HttpsApi(LLM):
             raise ValueError('HttpsApi endpoint must not contain a query or fragment.')
 
         self._host = parsed_endpoint.netloc
+        # DeepSeek's own API: no /v1 in the documented path, and its own switch for thinking (see draw_sample).
+        self._deepseek = parsed_endpoint.hostname == 'api.deepseek.com'
         base_path = parsed_endpoint.path.rstrip('/')
-        if not base_path:
+        if not base_path and not self._deepseek:
             base_path = '/v1'
         if base_path.endswith('/chat/completions'):
             self._request_path = base_path
@@ -86,7 +88,13 @@ class HttpsApi(LLM):
         self._cumulative_error = 0
         self._request_count = 0
         self._last_usage = {}
+        self._last_finish_reason = None
         self._cumulative_usage = {}
+
+    @property
+    def last_finish_reason(self) -> str | None:
+        """Why the most recent successful reply ended; 'length' means it was cut at max_tokens."""
+        return self._last_finish_reason
 
     @property
     def last_usage(self) -> dict:
@@ -173,9 +181,12 @@ class HttpsApi(LLM):
                 if self._kwargs.get('top_p') is not None:
                     payload_data['top_p'] = self._kwargs['top_p']
                 if 'enable_thinking' in self._kwargs:
-                    payload_data['enable_thinking'] = bool(
-                        self._kwargs['enable_thinking']
-                    )
+                    thinking = bool(self._kwargs['enable_thinking'])
+                    if self._deepseek:
+                        # DeepSeek thinks unless told not to, and then ignores temperature.
+                        payload_data['thinking'] = {'type': 'enabled' if thinking else 'disabled'}
+                    else:
+                        payload_data['enable_thinking'] = thinking
                 payload = json.dumps(payload_data)
                 headers = {
                     'Authorization': f'Bearer {self._key}',
@@ -196,7 +207,10 @@ class HttpsApi(LLM):
                 data = json.loads(response_text)
 
                 # Extract content from the standard response format
-                response = data['choices'][0]['message']['content']
+                choice = data['choices'][0]
+                # content is null when thinking used up max_tokens before the answer started
+                response = choice['message']['content'] or ''
+                self._last_finish_reason = choice.get('finish_reason')
                 usage = data.get('usage') or {}
                 self._last_usage = usage if isinstance(usage, dict) else {}
                 for name, value in self._last_usage.items():

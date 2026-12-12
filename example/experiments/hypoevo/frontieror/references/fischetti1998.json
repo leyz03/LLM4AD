@@ -1,0 +1,8 @@
+{
+  "slug": "fischetti1998",
+  "source": "Gurobi solutions of the public instances in the FrontierOR dataset (huggingface.co/datasets/frontieror/FrontierOR, tasks/fischetti1998/gurobi_solution); both status optimal. Objectives re-computed by the challenge's checker on 2026-12-04. A local stand-in for the challenge's frozen reference, which is not published.",
+  "references": {
+    "tiny_instance": 287.0,
+    "large_instance_1": 17388.0
+  }
+}

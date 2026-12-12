@@ -1,4 +1,10 @@
-"""Fixed total-capacity niches using CodeBLEU syntax/dataflow landmarks."""
+"""Fixed total-capacity niches using CodeBLEU syntax/dataflow landmarks.
+
+Duplicates: by default a child is a duplicate only of a member with the same code. With dedup='behaviour' it is
+also a duplicate of a member with the same F1 behaviour, the per-instance search scores
+(docs/hypoevo-exploration/README.md §1.2): on bin packing, Best Fit clones written differently filled the whole
+population and starved selection of any other parent (README §7.4).
+"""
 from __future__ import annotations
 
 import hashlib
@@ -28,6 +34,15 @@ tree-sitter 0.22 expects the underlying TSLanguage pointer. No global patching.
         return Language(pointer(grammar, b'tree_sitter.Language'))
 
 
+def behaviour_key(result):
+    """F1 fingerprint: the per-instance search scores, or the scalar score when the task has no per-instance split.
+    Rounded to 9 decimals, so the same decisions match despite float noise in how a cost is summed."""
+    scores = result.get('instance_scores')
+    if scores:
+        return tuple((k, round(float(v), 9)) for k, v in sorted(scores.items()))
+    return (('score', round(float(result['score']), 9)),)
+
+
 @dataclass
 class Candidate:
     id: int
@@ -44,12 +59,18 @@ class Candidate:
     def digest(self):
         return hashlib.sha256(self.code.encode()).hexdigest()
 
+    @property
+    def behaviour(self):
+        return behaviour_key(self.result)
+
 
 class NichePopulation:
-    def __init__(self, capacity=16, partitions=4, seed=2024):
+    def __init__(self, capacity=16, partitions=4, seed=2024, dedup='code'):
         if not 1 <= partitions <= capacity:
             raise ValueError('require 1 <= partitions <= total population capacity')
-        self.capacity, self.partitions, self.seed = capacity, partitions, seed
+        if dedup not in ('code', 'behaviour'):
+            raise ValueError("dedup must be 'code' or 'behaviour'")
+        self.capacity, self.partitions, self.seed, self.dedup = capacity, partitions, seed, dedup
         self.members = []
         self.best = None
         self.anchors = []
@@ -93,12 +114,22 @@ class NichePopulation:
         for x, label in zip(self.members, self.kmeans.labels_):
             x.niche = int(label)
 
-    def register(self, child):
+    def find_duplicate(self, child):
+        """The member with the child's code or, with dedup='behaviour', with its F1 behaviour; None if there is none.
+        A behaviour duplicate has the member's score, so register keeps the member (the earlier program)."""
+        same_code = next((x for x in self.members if x.digest == child.digest), None)
+        if same_code or self.dedup == 'code':
+            return same_code
+        key = child.behaviour
+        return next((x for x in self.members if x.behaviour == key), None)
+
+    def register(self, child, protect=False):
+        """protect: keep the child even if its niche is full of better scores, in place of the niche's last member."""
         if not isinstance(child.score, (int, float)) or not np.isfinite(child.score):
             return False
         if self.best is None or child.score > self.best.score:
             self.best = child
-        existing = next((x for x in self.members if x.digest == child.digest), None)
+        existing = self.find_duplicate(child)
         if existing:
             if child.score <= existing.score:
                 return False
@@ -114,7 +145,7 @@ class NichePopulation:
                   for i in range(self.active_partitions)]
         self.members = [x for i, q in enumerate(quotas)
                         for x in sorted((x for x in self.members if x.niche == i),
-                                        key=lambda x: x.score, reverse=True)[:q]]
+                                        key=lambda x: (protect and x is child, x.score), reverse=True)[:q]]
         return any(x.id == child.id for x in self.members)
 
     def select(self, rng, cross=False):

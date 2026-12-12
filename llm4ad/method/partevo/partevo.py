@@ -68,7 +68,8 @@ class PartEvo:
 
                  local_algo_base="",
 
-                 feature_used: Tuple[Literal['ast', 'language'], ...] = ('ast',),
+                 feature_used: Tuple[Literal['ast', 'tour', 'language'], ...] = ('ast',),
+                 recluster_every: Optional[int] = None,
 
                  use_resource_tilt: bool = False,
                  bert_model_path: str = '',
@@ -123,7 +124,8 @@ class PartEvo:
                                     bert_model_path=bert_model_path,
                                     feature_type=self.feature_used,
                                     debug_flag=self._debug_mode,
-                                    niche_log_path=niche_log_path)
+                                    niche_log_path=niche_log_path,
+                                    recluster_every=recluster_every)
 
         self.local_algo_base = local_algo_base
         self._sampler = PartEvoSampler(llm, self._template_program_str)
@@ -203,6 +205,7 @@ class PartEvo:
                     # register to profiler
                     func.all_ins_performance = evaluation_return.get('all_ins_performance', None)
                     func.list_performance = evaluation_return.get('list_performance', None)
+                    func.behaviour = evaluation_return.get('probe_tours', None)  # for the 'tour' feature
                     func.score = evaluation_return.get('score', None)
             else:
                 func.all_ins_performance = None
@@ -267,6 +270,7 @@ class PartEvo:
                 # register to profiler
                 func.all_ins_performance = evaluation_return.get('all_ins_performance', None)
                 func.list_performance = evaluation_return.get('list_performance', None)
+                func.behaviour = evaluation_return.get('probe_tours', None)  # for the 'tour' feature
                 func.score = evaluation_return.get('score', None)
         else:
             func.all_ins_performance = None
@@ -298,6 +302,8 @@ class PartEvo:
 
     def _continue_loop(self) -> bool:
         """Check if termination conditions (max generations or max samples) have been met."""
+        if self._pool.fatal_error is not None:
+            return False
         if self._max_sample_nums is None:
             return True
         elif self._max_generations is not None and self._max_sample_nums is None:
@@ -492,9 +498,11 @@ class PartEvo:
 
         # Phase 2: Evolutionary Search Loop
         # Skipped after an interrupted init: with no valid parent, select_parent returns 'error' forever.
-        if not self._llm_interrupted:
+        if not self._llm_interrupted and self._pool.fatal_error is None:
             print("🧬 Starting evolutionary training pipeline...")
             self._multi_threaded_sampling(self._partevo_multi_threaded_sampling)
+        if self._pool.fatal_error is not None:
+            raise self._pool.fatal_error
 
         # Phase 3: Cleanup and Reporting
         if self._profiler is not None:

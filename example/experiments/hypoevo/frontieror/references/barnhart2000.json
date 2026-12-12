@@ -1,0 +1,13 @@
+{
+  "slug": "barnhart2000",
+  "source": "Gurobi solutions of the public instances in the FrontierOR dataset (huggingface.co/datasets/frontieror/FrontierOR, tasks/barnhart2000/gurobi_solution), for instance files byte-identical to the local ones; objectives re-computed by the problem's checker. A local stand-in for the challenge's unpublished frozen reference.",
+  "references": {
+    "tiny_instance": 64.0
+  },
+  "gurobi": {
+    "tiny_instance": {
+      "gurobi_status": "optimal",
+      "mip_gap": null
+    }
+  }
+}

@@ -1,0 +1,92 @@
+{
+  "protocol_version": 1,
+  "tasks": [
+    "barnhart2000",
+    "bodur2017",
+    "cordeau2006",
+    "fischetti1998",
+    "hoffman1993",
+    "nagy2015"
+  ],
+  "methods": [
+    "hypoevo",
+    "eoh",
+    "partevo"
+  ],
+  "seeds": [
+    2024
+  ],
+  "max_calls": 150,
+  "population_size": 16,
+  "partitions": 4,
+  "summary_interval": 6,
+  "operators": [
+    "reflection",
+    "summary",
+    "cross"
+  ],
+  "task_specs": {
+    "barnhart2000": {
+      "kind": "frontieror",
+      "slug": "barnhart2000",
+      "reference": "frontieror/references/barnhart2000.json",
+      "time_scale": 1.0,
+      "smoke": {
+        "time_scale": 0.1
+      }
+    },
+    "bodur2017": {
+      "kind": "frontieror",
+      "slug": "bodur2017",
+      "reference": "frontieror/references/bodur2017.json",
+      "time_scale": 1.0,
+      "smoke": {
+        "time_scale": 0.1
+      }
+    },
+    "cordeau2006": {
+      "kind": "frontieror",
+      "slug": "cordeau2006",
+      "reference": "frontieror/references/cordeau2006.json",
+      "time_scale": 1.0,
+      "smoke": {
+        "time_scale": 0.1
+      }
+    },
+    "fischetti1998": {
+      "kind": "frontieror",
+      "slug": "fischetti1998",
+      "reference": "frontieror/references/fischetti1998.json",
+      "time_scale": 1.0,
+      "smoke": {
+        "time_scale": 0.1,
+        "baseline": "frontieror/fixtures/fischetti1998_greedy.py"
+      }
+    },
+    "hoffman1993": {
+      "kind": "frontieror",
+      "slug": "hoffman1993",
+      "reference": "frontieror/references/hoffman1993.json",
+      "time_scale": 1.0,
+      "smoke": {
+        "time_scale": 0.1
+      }
+    },
+    "nagy2015": {
+      "kind": "frontieror",
+      "slug": "nagy2015",
+      "reference": "frontieror/references/nagy2015.json",
+      "time_scale": 1.0,
+      "smoke": {
+        "time_scale": 0.1
+      }
+    }
+  },
+  "llm": {
+    "temperature": 1.0,
+    "max_tokens": 16384,
+    "timeout": 300,
+    "enable_thinking": false
+  },
+  "worker_timeout": 43200
+}
