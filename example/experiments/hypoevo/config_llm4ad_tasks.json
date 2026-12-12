@@ -1,0 +1,94 @@
+{
+  "protocol_version": 1,
+  "tasks": [
+    "online_bin_packing",
+    "knapsack_construct",
+    "jssp_construct",
+    "orienteering_construct",
+    "admissible_set",
+    "wsct"
+  ],
+  "methods": [
+    "hypoevo",
+    "eoh",
+    "partevo"
+  ],
+  "seeds": [
+    2024,
+    2025,
+    2026
+  ],
+  "max_calls": 150,
+  "population_size": 16,
+  "partitions": 4,
+  "summary_interval": 6,
+  "operators": [
+    "reflection",
+    "summary",
+    "cross"
+  ],
+  "task_specs": {
+    "online_bin_packing": {
+      "evaluation": "llm4ad.task.optimization.online_bin_packing.evaluation:OBPEvaluation",
+      "kwargs": {
+        "n_instances": 5,
+        "n_items": 5000,
+        "capacity": 100
+      },
+      "smoke": {
+        "n_instances": 2,
+        "n_items": 500
+      }
+    },
+    "knapsack_construct": {
+      "evaluation": "llm4ad.task.optimization.knapsack_construct.evaluation:KnapsackEvaluation",
+      "test": {
+        "n_instance": 64
+      },
+      "smoke": {
+        "n_instance": 3
+      },
+      "negate_score": true
+    },
+    "jssp_construct": {
+      "evaluation": "llm4ad.task.optimization.jssp_construct.evaluation:JSSPEvaluation",
+      "test": {
+        "n_instance": 64
+      },
+      "smoke": {
+        "n_instance": 3,
+        "n_jobs": 10,
+        "n_machines": 5
+      }
+    },
+    "orienteering_construct": {
+      "evaluation": "llm4ad.task.optimization.orienteering_construct.evaluation:OrienteeringEvaluation",
+      "test": {
+        "n_instance": 64
+      },
+      "smoke": {
+        "n_instance": 3
+      }
+    },
+    "admissible_set": {
+      "evaluation": "llm4ad.task.optimization.admissible_set.evaluation:ASPEvaluation",
+      "test": false
+    },
+    "wsct": {
+      "evaluation": "example_task_wsct.py:WSCTEvaluation",
+      "test": {
+        "n_instance": 64
+      },
+      "smoke": {
+        "n_instance": 3
+      }
+    }
+  },
+  "llm": {
+    "temperature": 1.0,
+    "max_tokens": 4096,
+    "timeout": 120,
+    "enable_thinking": false
+  },
+  "worker_timeout": 7200
+}

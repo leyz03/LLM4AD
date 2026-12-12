@@ -1,3 +1,5 @@
+> **FrontierOR Challenge（本分支）**：工作流的上手指南、怎么跑测试、演化树网页的用法，见 [example/experiments/hypoevo/README_FrontierOR.md](example/experiments/hypoevo/README_FrontierOR.md)。
+
 <div align="center">
 <h1 align="center">
 <img src="./assets/figs/logo.png" alt="LLM4AD Logo" style="width: 90%; height: auto;">

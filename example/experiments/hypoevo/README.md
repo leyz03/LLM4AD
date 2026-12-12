@@ -1,5 +1,7 @@
 # HypoEvo: implementation and ablation experiments
 
+> FrontierOR Challenge 的组员上手指南（中文）：[README_FrontierOR.md](README_FrontierOR.md)。
+
 HypoEvo adds a hypothesis → candidate → paired evaluation → evidence-memory
 loop to niche-based LLM algorithm search. It is a separate method inspired by
 PartEvo, preserving the existing PartEvo and EoH implementations for comparison.
@@ -133,6 +135,60 @@ Equal call counts do not mean equal token counts, runtime, or candidate counts;
 those are logged. Local seeds do not guarantee deterministic remote model
 responses. Three runs are a pilot, not sufficient support for broad statistical
 claims. To increase repetitions, edit config or use `--seeds`.
+
+## Any other task
+
+Besides the built-in `tsp`, `cvrp`, `mec` and `tsp_eohs`, a run accepts any
+LLM4AD `Evaluation`, as EoH does: the task supplies the template program, the
+task description and a scalar score (higher is better); initial algorithms are
+optional (`seed_population`). Name the task in `tasks` and describe it in
+`task_specs` (`config_llm4ad_tasks.json`; `tasks.py` lists every field):
+
+```json
+"task_specs": {
+  "knapsack_construct": {
+    "evaluation": "llm4ad.task.optimization.knapsack_construct.evaluation:KnapsackEvaluation",
+    "test": {"n_instance": 64},
+    "smoke": {"n_instance": 3}
+  },
+  "wsct": {"evaluation": "example_task_wsct.py:WSCTEvaluation"}
+}
+```
+
+`tasks.TaskAdapter` wraps the task without editing it:
+
+* **Test split.** Upstream tasks hard-code their instance seed, so the test
+  split is built with every seed the task sets shifted (`instance_seed`,
+  default 0 for search, i.e. the upstream data, and 1 for test). The two data
+  sets must differ. A task that sets no seed needs different `test` arguments,
+  or `"test": false` (the report then uses search scores, `held_out` false).
+* **Per-instance scores.** If the task keeps its instances in `_datasets`, it
+  is scored one instance at a time (instance-count attributes set to 1) and
+  the result is kept only if, on the baseline, the mean equals the task's own
+  score. HypoEvo's paired gate needs this. Otherwise the run uses the scalar
+  score, and the gate finds no evidence. The log records which case applies.
+* **Gate.** This is the same `validate_program` the built-in tasks use. A
+  template's own top-level imports and statements (for example jssp's type
+  aliases) are allowed, and they are restored when a candidate omits them.
+* **Time limit.** The task's `timeout_seconds` applies to the candidate's own
+  run. The outer process limit adds 60 s for starting the spawned process.
+* **Score direction.** `knapsack_construct` returns minus the packed value, so
+  as shipped a search minimises the value (EoH in the first pilot cut the test
+  value from 454 to 109). Its specs set `"negate_score": true`. The other
+  upstream single-objective tasks point the right way.
+* **Gate vs EoH.** EoH and PartEvo splice every body into the template's
+  signature and drop imports outside the allowlist. HypoEvo validates the
+  model's whole code block. The gate therefore accepts a different annotation
+  (and restores the template's), and `typing`/`__future__` imports. Argument
+  names must still match.
+
+Checked on 2026-12-02: 14 of the 15 upstream single-objective tasks construct
+and score their template, and 13 split into per-instance scores.
+`admissible_set` is one deterministic instance, so it keeps a scalar score and
+needs `"test": false`. `bp_2d_construct`'s template exceeds the task's default
+time limit, so it is unchecked. Multi-objective tasks (`*_2O`, `pymoo_moead`)
+return score vectors. A run on one of them stops with "baseline program failed
+evaluation".
 
 ## Ablation matrix
 
