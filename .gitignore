@@ -25,5 +25,6 @@ llm4ad.egg-info/dependency_links.txt
 
 .env
 .venv/
+.venv-hypoevo/
 #LLaMEA logs content in this directory.
 **/exp-*
