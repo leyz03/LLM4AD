@@ -27,28 +27,41 @@
 
 ## 1. 总体流程：agent 是怎么组织的
 
-一道题从下载到提交，分成 7 级：
+一道题从下载到提交，分成 7 级。橙色的两级调用 LLM，其余各级都是确定的代码；虚线框是外部输入、可选的一级或旁路。
 
+```mermaid
+%%{init: {"flowchart": {"wrappingWidth": 420}}}%%
+flowchart TB
+    L0["第 0 级 比赛环境（官方）<br/>uv run frontieror init<br/>产物：题面、公开实例、checker、Python 3.14 环境、DATA_LOADER"]
+    L1["第 1 级 接入题目<br/>frontieror_round.py · frontieror_task.py<br/>产物：frontieror/references/题目.json、任务配置、本地评测器"]
+    L2["第 2 级 种子程序<br/>frontieror_seeds.py：LLM 写 solve，失败就带着结果让它修<br/>产物：seeds/frontieror_题目_seed.json（4 个名额，最多 16 次调用）"]
+    L3["第 3 级 生成实例（目前只有 4 道题有生成器）<br/>frontieror_prepare.py · frontieror_generator_check.py<br/>产物：search 10 个 + confirm 24 个实例，solutions.json"]
+    L4["第 4 级 进化搜索<br/>run_experiment.py → HypoEvo（hypoevo_hard），循环见 4.2 的图<br/>产物：best.py、candidates / gates / trials.jsonl、state.json"]
+    L5["第 5 级 选定与写回<br/>frontieror_finalize.py --pick … --write --test<br/>产物：starter 的 algorithms/题目/solve.py，报告在 outputs/frontieror_final/"]
+    L6["第 6 级 提交（人工，先和全队确认）<br/>uv run frontieror submit --wait<br/>结果：每个私有实例的分数或失败原因，每队每天 1 次"]
+    HF[("Hugging Face 公开数据集<br/>公开实例的 Gurobi 解，逐字节相同才用")]
+    KEY[(".env 里的 LLM<br/>DeepSeek 等，可写多组 key")]
+    BL["对照基线 EoH / PartEvo<br/>同一份种子、同样的调用预算，不经过 G2–G4"]
+    VIEW["旁路：演化树网页<br/>GUI/evotree 读 candidates + gates"]
+
+    L0 --> L1 --> L2 --> L3
+    L3 -->|"spec 加 generated 后进入搜索"| L4
+    L2 -.->|"没有生成器的题"| L4
+    L4 -->|"候选 + 冠军"| L5
+    L5 -->|"写进 starter 的 algorithms/"| L6
+    HF --> L1
+    KEY --> L2
+    KEY --> L4
+    BL -.- L4
+    L4 -.-> VIEW
+
+    classDef llm fill:#fff1ea,stroke:#ff4f00,stroke-width:2px,color:#111
+    classDef side fill:#f4f5f6,stroke:#9aa0a8,stroke-dasharray:5 4,color:#111
+    class L2,L4 llm
+    class L3,HF,KEY,BL,VIEW side
 ```
-第 0 级  比赛环境     uv run frontieror init（官方）            题面、公开实例、checker、Python 3.14 环境
-   │
-第 1 级  接入题目     frontieror_round.py + frontieror_task.py  参考值、任务配置、本地评测器（模拟官方沙盒）
-   │
-第 2 级  种子程序     frontieror_seeds.py                       LLM 写初始程序，失败就带着结果让它修
-   │
-第 3 级  生成实例     frontieror_generators.py                  更多搜索实例 + 确认实例（目前 4 道题有）
-   │                  frontieror_prepare.py
-   │                  frontieror_generator_check.py
-   │
-第 4 级  进化搜索     run_experiment.py → HypoEvo                反复“提假设 → 写代码 → 评测 → 判定”
-   │                  llm4ad/method/hypoevo/                    硬约束 G2/G3/G4 决定谁能进种群、谁当冠军
-   │
-第 5 级  选定与写回   frontieror_finalize.py                    真实时限下重测，写进 starter/algorithms/，跑官方 test
-   │
-第 6 级  提交         uv run frontieror submit（官方，人工）
-   
-旁路     观察         GUI/evotree/                              把每个 run 画成演化树网页
-```
+
+同样两张图的网页版在 `frontieror/workflow.html`，下载后用浏览器打开即可（不联网也能看）。网页版标出了每一级的外部输入和产物，还有第 4 级循环的大图。
 
 **分工原则：LLM 只负责提出想法和写代码；程序能不能运行、能不能进种群、能不能当冠军、最后交哪一个，全部由代码按事先定好的规则判断。** 硬约束写在代码里，提示词只负责把证据（checker 的报错、每个实例的结果、反例）带给模型。
 
@@ -195,9 +208,67 @@ LLM 在工作流里扮演以下几种角色，其余环节都不调用 LLM：
 
 #### 4.2 HypoEvo 的主循环：`llm4ad/method/hypoevo/hypoevo.py`
 
+比赛用 `hypoevo_hard`（`constraints=True`）。下图是它的主循环：每一圈产生一个候选，直到 LLM 调用次数用完。橙色是调用 LLM 的步骤，粗框是硬约束的判定。
+
+```mermaid
+%%{init: {"flowchart": {"wrappingWidth": 420}}}%%
+flowchart TB
+    SEED["登记种子 _register_initial_programs<br/>逐个评测，过 G2；不调用 LLM"]
+    TPL["种群为空时：题目模板（空解）评测后进种群"]
+    FIRST["定第一个冠军 _first_champion<br/>种子按分数从高到低跑 G4；失败的送修复"]
+    MORE{"LLM 调用次数还有？"}
+    DONE["结束：交出冠军<br/>没有冠军 → _fallback：失败最少的，再比分"]
+    OP["选算子 _next_operator<br/>G3 有可用的缺陷且上一步不是反例 → counterexample<br/>否则在 reflection / summary / cross 之间轮换"]
+    GAP["G3 找结构缺陷 _next_gap<br/>冠军比已知最好解差 0.002 以上，0.2 倍时限重跑仍一样<br/>（程序自己找到的解不算）"]
+    PAR["选父代 NichePopulation.select<br/>随机一个生态位，3 选 1 锦标赛；cross 再从别的生态位取一个<br/>分出生态位之前：一律 reflection，父代随机"]
+    CTX["拼上下文 context()<br/>题面 · 父代的代码和分数 · 最多 6 条实验记录<br/>全局总结（仅 summary）· 父代 0 的逐实例结果"]
+    MEM[("实验记忆 memory.py<br/>trials.jsonl；Wilcoxon 门槛：增益减 0.005")]
+    CALL["调用 LLM<br/>reflection 2 次：先提假设，再写代码<br/>summary 1 次（总结过期时再加 1 次）· cross 1 次 · 反例 2 次：先诊断，再修正"]
+    GATE{"接口检查 gate()"}
+    BAD["无效候选：只许 solve 和允许的模块，不通过就没有分数，只写日志和记忆"]
+    EVAL["评测 evaluate_program<br/>绑 2 核、真实或缩短的时限、4 GB<br/>→ trials.jsonl · candidates.jsonl"]
+    G2{"G2：有搜索实例失败？"}
+    REP["修复 _repair<br/>带着 checker 的报错，最多 2 次"]
+    REJ["拒绝；没有零失败程序时，失败最少的一个独自当替补"]
+    ADM["进种群 _admit → register<br/>去掉重复代码，按生态位配额保留高分"]
+    G4["G4 挑战冠军 _challenge<br/>分数高于冠军 → 重测取平均仍更好<br/>→ 确认集轮流取 12 个，单侧 Wilcoxon p 小于 0.05，全部确认实例零失败"]
+    NEW["新冠军，或保持原冠军<br/>写 gates.jsonl"]
+    NEXT(("下一圈"))
+
+    SEED --> FIRST
+    SEED -.->|"种群为空"| TPL -.-> FIRST
+    FIRST --> MORE
+    MORE -->|"否"| DONE
+    MORE -->|"是"| OP --> PAR --> CTX --> CALL --> GATE
+    GAP -.-> OP
+    MEM -.-> CTX
+    GATE -->|"不通过"| BAD
+    GATE -->|"通过"| EVAL --> G2
+    EVAL -.->|"写入账本"| MEM
+    G2 -->|"是"| REP
+    REP -->|"修好的程序重新评测"| EVAL
+    REP -->|"2 次后仍失败"| REJ
+    G2 -->|"否"| ADM --> G4 --> NEW
+    G4 -->|"重测或确认时失败"| REP
+    BAD --> NEXT
+    REJ --> NEXT
+    NEW --> NEXT
+    NEXT --> MORE
+
+    classDef llm fill:#fff1ea,stroke:#ff4f00,stroke-width:2px,color:#111
+    classDef gate fill:#ffffff,stroke:#111,stroke-width:3px,color:#111
+    classDef side fill:#f4f5f6,stroke:#9aa0a8,stroke-dasharray:5 4,color:#111
+    class CALL,REP llm
+    class G2,GAP,G4 gate
+    class TPL,MEM,BAD,DONE side
+```
+
+修复也算一次候选，同样要过 G2 和 G4。下面逐项说明。
+
 **`HypoEvo.run()`：**
 
 1. **登记种子**（`_register_initial_programs`）：评测每个种子，不调用 LLM；`hypoevo_hard` 下种子也要过 G2（`_admit`）。
+   - 一个种子也没进种群时（没有种子，或每个种子的评测都没有给出分数），把题目模板（返回空解）评测后放进种群，让搜索有一个父代可用。种子只是有实例失败时不会走到这一步：G2 会让失败最少的那个先当替补。
 2. **定第一个冠军**（`_first_champion`，仅 `hypoevo_hard`）：从分数最高的种子开始，依次尝试 G4。G2 没通过的种子，在种群还太小时送去修复。
 3. **循环到预算用完**：每一步先由 `_next_operator()` 决定算子，再由 `_step()` 执行。
 4. **结束**：返回冠军；没有冠军时，返回 `_fallback()` 选出的程序。同时写 `state.json`。
@@ -243,8 +314,8 @@ LLM 在工作流里扮演以下几种角色，其余环节都不调用 LLM：
 | 约束 | 规则 | 代码 | `gates.jsonl` 里的判定 |
 |---|---|---|---|
 | G2 不失败才能进种群 | 在任何一个搜索实例上失败，就不进种群，带着 checker 的报错（`failure_report`）退回给模型修复（`_repair` + `repair_prompt`），最多 2 次。没有零失败程序时，让失败最少的一个独自当替补，等第一个零失败程序出现后再离开 | `_admit`、`_enforce`、`_repair` | `passed`、`rejected`、`stand_in` |
-| G4 冠军要经过确认 | 分数超过冠军的成员先重测一次，有失败就修复，并移出种群（还没有冠军时的唯一成员除外）；两次取平均后不再更好就保持原冠军。然后在确认实例上比较：每次轮流取 12 个，用 Wilcoxon 单侧检验，p < 0.05 才算胜出；还要在全部确认实例上零失败 | `_challenge`、`verdict` | `new_champion`、`kept_champion`、`not_better_on_average`、`failed_on_repeat`、`failed_on_confirmation` |
-| G3 结构缺陷变成反例 | 冠军在某个实例上比已知最好的解差 0.002 以上，就用 0.2 倍时限重跑一次（`mark_stuck`）。结果不变，说明是程序里的规则排除了更好的解，不是时间不够。这时先让模型对照那个更好的解逐步追踪代码（`diagnosis_prompt`），再让它改（`counterexample_text`，实例和解超过 24000 字符就不展示）。每个缺陷最多试 3 次 | `_next_gap`、`_counterexample`、`_closes`；已知最好解记在 `BestKnown` | `structural_gap`、`search_limited`、`gap_closed`、`gap_open` |
+| G4 冠军要经过确认 | 分数超过冠军的成员先重测一次，有失败就修复，并移出种群（还没有冠军时的唯一成员除外）；两次取平均后不再更好就保持原冠军。然后在确认实例上比较：每次轮流取 12 个，用 Wilcoxon 单侧检验，p < 0.05 才算胜出；还要在全部确认实例上零失败。还没有冠军时，在确认实例上失败的挑战者留在种群里，记下它的确认失败数供 `_fallback` 比较；第一个冠军出现后，这些成员移出种群。没有确认集的题（spec 没配 `generated`）只看重测：第一个通过重测的程序直接当冠军，之后比两次的平均搜索分 | `_challenge`、`verdict` | `new_champion`、`kept_champion`、`not_better_on_average`、`failed_on_repeat`、`failed_on_confirmation` |
+| G3 结构缺陷变成反例 | 冠军在某个实例上比已知最好的解差 0.002 以上，就用 0.2 倍时限重跑一次（`mark_stuck`）。结果不变，说明是程序里的规则排除了更好的解，不是时间不够。这时先让模型对照那个更好的解逐步追踪代码（`diagnosis_prompt`），再让它改（`counterexample_text`，实例和解超过 24000 字符就不展示）。每个缺陷最多试 3 次。更好的解如果是冠军自己（或另一个 run 里同一份代码）找到的，就不是规则排除了它，记为 `search_limited`，不送反例 | `_next_gap`、`_counterexample`、`_closes`；已知最好解记在 `BestKnown` | `structural_gap`、`search_limited`、`gap_closed`、`gap_open` |
 | 没有冠军时的选择 | 取搜索集 + 全部确认实例上失败最少的成员，失败数相同时比搜索分 | `_fallback` | `fallback` |
 
 这些参数可以在配置的 `"constraints": {...}` 里改，默认值见 `Constraints`：`repairs` 2、`gap` 0.002、`gap_attempts` 3、`probe_scale` 0.2、`alpha` 0.05、`confirm_block` 12、`max_example_chars` 24000。
@@ -385,12 +456,10 @@ cd example/experiments/hypoevo
 测试都用假 LLM，不花钱、不联网。在 `example/experiments/hypoevo/` 下运行：
 
 ```bash
-PYTHONHASHSEED=0 ../../../.venv-hypoevo/bin/python -m pytest -q \
-    test_hypoevo.py test_constraints.py test_explore.py test_llm_provider.py \
-    test_tasks.py test_partevo.py test_tsp_eohs.py test_frontieror.py
+PYTHONHASHSEED=0 ../../../.venv-hypoevo/bin/python -m pytest -q test_*.py
 ```
 
-结果应该是 **136 passed**，约 5 分钟。`test_frontieror.py` 需要初始化过的 starter，没有时会跳过（skipped）。
+结果应该是 **161 passed**，约 5 分钟（2026-12-12 在新 clone 上实测）。`test_frontieror.py` 需要初始化过的 starter，没有时这部分会跳过（skipped），通过数相应变少。
 
 | 文件 | 测的是什么 |
 |---|---|
@@ -401,6 +470,8 @@ PYTHONHASHSEED=0 ../../../.venv-hypoevo/bin/python -m pytest -q \
 | `test_tasks.py` | 把任意 LLM4AD 任务接进实验框架（`tasks.py`） |
 | `test_partevo.py`、`test_tsp_eohs.py` | PartEvo 的生态位、TSP 任务的计分 |
 | `test_frontieror.py` | 比赛任务：计分公式、checker、失败记 0 分、接口检查、绑核和内存上限、种子的修复循环、写回 starter |
+| `test_harness_interface.py` | EoH/PartEvo 重建程序时保留用到的顶层 import、CVRP 模板的容量注解、允许模块的列表对每种方法都一样 |
+| `test_mec.py` | MEC 评测器（生态位实验用的任务）：评测次数上限、越界查询、失败分类 |
 
 在集群上，测试和下面的冒烟运行都要放到计算节点上跑（例如 `srun ... bash -c '...'`），不要在登录节点上跑。
 
@@ -443,6 +514,7 @@ $PY frontieror_finalize.py --config config_frontieror_round.json --task fischett
 cd ../../../frontieror-starter && uv run frontieror submit --wait
 ```
 
+- **`--config` 每次都要写**：`frontieror_seeds.py` 和 `frontieror_finalize.py` 不带 `--config` 时读的是 `config_frontieror.json`（练习初期的配置），不是 `config_frontieror_round.json`。照上面的命令跑没有问题。
 - **花费**：`--max-calls` 是每个 run 的 LLM 调用上限（配置里一般是 50 或 150）。
 - **算力**：每次评测绑 2 个核，同一个程序的各个实例同时跑，所以占用的核数约为 `--jobs` × 实例数 × 2。在真实时限下，每个候选的评测约需 1 分钟，一个 50 次调用的 run 约 1 小时。
 - **中断续跑**：run 中断后重新运行同一条命令，已完成的 run 会跳过。
@@ -507,6 +579,6 @@ cd ../../../frontieror-starter && uv run frontieror submit --wait
 ## 10. 已知问题
 
 - **G2 会被谁都解不出的实例卡住。** 2026-12-11 在 hoffman1993 上，有一个搜索实例在 60 s 内没有任何程序能解出（参考求解器也要将近 600 s）。G2 因此把所有新程序都挡在门外，种群里一直只有 1 个替补，冠军挑战一次也没发生。另外，有个候选和替补失败的实例完全相同、分数更高，也被拒绝了。改法见 3.2，**还没有改。**
-- 只有 4 道题有生成器，只有 hoffman1993 有参考求解器。其他题的 G2 只能在公开实例上检查，G4 没有确认实例。
+- 只有 4 道题有生成器，只有 hoffman1993 有参考求解器。其他题的 G2 只能在公开实例上检查，G4 没有确认实例，只看重测（见 4.3）。
 - 生成实例的规模和结构是根据题面猜的，和私有实例像不像，无法直接验证，只能看官方提交的结果。例如 hoffman1993 换成在生成实例上失败更少的程序后，私有实例上的失败从 2 个降到了 1 个。
 - 代码注释里引用的 `docs/frontieror/README.md §…` 是我们的实验记录，不在公开分支里。
