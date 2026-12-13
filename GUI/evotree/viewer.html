@@ -19,7 +19,7 @@
   --seq-hi: #0d366b;        /* best valid score */
   --s1: #2a78d6; --s2: #eb6834; --s3: #1baf7a; --s4: #eda100;
   --s5: #e87ba4; --s6: #008300; --s7: #4a3aa7; --s8: #e34948;
-  --good: #006300; --bad: #c03030;
+  --good: #006300; --bad: #c03030; --warn: #e0a400;
   --add-bg: rgba(12,163,12,.12); --del-bg: rgba(208,59,59,.12);
   --font-ui: "IBM Plex Sans", "PingFang SC", "Hiragino Sans GB", "Noto Sans CJK SC", "Microsoft YaHei", system-ui, sans-serif;
   --font-mono: "IBM Plex Mono", ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace;
@@ -32,7 +32,7 @@
     --path: #f0a04b; --seq-lo: #1c5cab; --seq-hi: #cde2fb;
     --s1: #3987e5; --s2: #d95926; --s3: #199e70; --s4: #c98500;
     --s5: #d55181; --s6: #008300; --s7: #9085e9; --s8: #e66767;
-    --good: #2fbf2f; --bad: #ec7272;
+    --good: #2fbf2f; --bad: #ec7272; --warn: #e8b84a;
     --add-bg: rgba(12,163,12,.2); --del-bg: rgba(208,59,59,.22);
     color-scheme: dark;
   }
@@ -166,6 +166,12 @@ td.concept { white-space: normal; min-width: 220px; color: var(--ink-2); }
 .links button { font: 500 12px var(--font-mono); border: 1px solid var(--line); background: var(--surface); border-radius: 10px; padding: 1px 8px; cursor: pointer; }
 .links button:hover { background: var(--surface-2); }
 .links .none { font-size: 12px; color: var(--muted); }
+.fails { list-style: none; margin: 4px 0 0; padding: 0; display: grid; gap: 3px; font-size: 12px; }
+.fails b { font-family: var(--font-mono); font-weight: 500; margin-right: 6px; }
+.fails span { color: var(--ink-2); overflow-wrap: anywhere; }
+.gates { list-style: none; margin: 4px 0 0; padding: 0; display: grid; gap: 4px; font-size: 12.5px; }
+.gates .when { color: var(--muted); font-family: var(--font-mono); margin-right: 6px; }
+.pill.warn { color: var(--warn); }
 .err { font: 12px var(--font-mono); color: var(--bad); background: var(--del-bg); padding: 6px 8px; border-radius: 4px; overflow-wrap: anywhere; }
 .codebar { display: flex; align-items: center; gap: 8px; }
 pre.code { margin: 0; max-height: 420px; overflow: auto; background: var(--surface-2); border-radius: 4px; padding: 8px 0; font: 12px/1.55 var(--font-mono); }
@@ -210,6 +216,7 @@ pre.code .gap { color: var(--muted); font-style: italic; }
             <button type="button" data-color="score" aria-pressed="true">得分</button>
             <button type="button" data-color="niche" aria-pressed="false">生态位</button>
             <button type="button" data-color="op" aria-pressed="false">算子</button>
+            <button type="button" data-color="fail" aria-pressed="false">失败数</button>
           </div>
           <label class="check"><input type="checkbox" id="show-invalid" checked> 显示无效节点</label>
           <span class="spacer"></span>
@@ -252,6 +259,23 @@ const OP_NAMES = {
   re: '反思 re', se: '总结 se', cn: '跨生态位 cn', lge: '局部+全局 lge',
   reflection: '反思', summary: '总结', cross: '交叉',
 };
+// hypoevo_hard's hard-constraint decisions (gates.jsonl)
+const GATE_TEXT = {
+  'G2 passed': ['G2 通过', '所有搜索实例都没有失败，进入种群', 'good'],
+  'G2 rejected': ['G2 拒绝', '有实例失败，不进种群，退回模型修复', 'bad'],
+  'G2 stand_in': ['G2 替补', '所有程序都有失败，它失败最少，暂时留在种群', 'warn'],
+  'G4 new_champion': ['G4 冠军', '重测和确认实例上都胜过旧冠军，且没有失败', 'best'],
+  'G4 kept_champion': ['G4 未胜出', '没有胜过当前冠军', 'mute'],
+  'G4 not_better_on_average': ['G4 未胜出', '重测后平均分不比冠军高', 'mute'],
+  'G4 failed_on_repeat': ['G4 重测失败', '重测时出现失败', 'bad'],
+  'G4 failed_on_confirmation': ['G4 确认失败', '确认实例上有失败', 'bad'],
+  'G4 fallback': ['结束时选中', '搜索结束时没有冠军，按搜索和确认实例上失败最少选为最终程序', 'best'],
+  'G3 structural_gap': ['G3 结构缺陷', '结果不随时限变化且比已知解差，生成反例步', 'warn'],
+  'G3 search_limited': ['G3 时间不足', '和已知解的差距来自搜索时间不足，不是结构缺陷', 'mute'],
+  'G3 gap_closed': ['G3 差距已补上', '反例步补上了和已知解的差距', 'good'],
+  'G3 gap_open': ['G3 差距仍在', '反例步没能补上差距', 'mute'],
+};
+const gateKey = (g) => g.gate + ' ' + g.decision;
 const LINEAGE_NOTE = {
   inferred: '这次运行没有记录父子关系（旧版日志）。图中的父代是从生成提示词里引用的程序推断的，算子名由提示词模板识别。用新版 run_experiment.py 重跑后会直接记录。',
   none: '这次运行没有父子关系记录（方法没有记录父代，或是旧版日志），所有程序都挂在起点下，只能看时间顺序。',
@@ -307,8 +331,10 @@ function buildModel(run) {
     n.improved = n.delta == null ? null : better(n.value, p.value);
   });
   const niches = [...new Set(nodes.map((n) => n.niche).filter((x) => x != null && x >= 0))].sort((a, b) => a - b);
+  const withInst = nodes.filter((n) => Array.isArray(n.fails));
+  const maxFail = withInst.reduce((m, n) => Math.max(m, n.fails.length), 0);
   const ops = [...new Set(chrono.map((n) => n.op).filter((x) => x != null && x !== 'seed'))];
-  return { meta, nodes, byId, best, pathIds, valid, neg, better, niches, ops, chrono,
+  return { meta, nodes, byId, best, pathIds, valid, neg, better, niches, ops, chrono, maxFail, hasInst: withInst.length > 0,
            maxCalls: Math.max(1, meta.llm_calls || 0, ...nodes.map((n) => n.calls || 0)) };
 }
 
@@ -333,6 +359,12 @@ function ancestors(id) {
 
 /* ---------- colors ---------- */
 function colorFn() {
+  if (ui.color === 'fail') {
+    // green: no instance failed; amber to red: 1 to the run's most failures; grey: no per-instance results
+    const ramp = d3.interpolateLab(css('--warn'), css('--bad'));
+    return (d) => !Array.isArray(d.fails) ? (d.value == null ? null : css('--muted'))
+      : d.fails.length === 0 ? css('--good') : ramp(M.maxFail <= 1 ? 1 : (d.fails.length - 1) / (M.maxFail - 1));
+  }
   if (ui.color === 'score') {
     const ramp = d3.interpolateLab(css('--seq-lo'), css('--seq-hi'));
     const n = M.valid.length;
@@ -351,7 +383,14 @@ function catLabel(k) { return ui.color === 'niche' ? '生态位 ' + k : (OP_NAME
 
 function renderLegend() {
   const parts = [];
-  if (ui.color === 'score') {
+  if (ui.color === 'fail') {
+    if (!M.hasInst) parts.push('<span>这次运行没有逐实例结果</span>');
+    else {
+      parts.push('<span><span class="sw" style="background:var(--good)"></span>没有失败</span>');
+      if (M.maxFail > 0) parts.push(`<span>失败 1<span class="ramp" style="background:linear-gradient(90deg,var(--warn),var(--bad))"></span>${M.maxFail} 个实例</span>`);
+      parts.push('<span><span class="sw" style="background:var(--muted)"></span>没有逐实例结果</span>');
+    }
+  } else if (ui.color === 'score') {
     const lo = M.valid[M.valid.length - 1], hi = M.valid[0];
     parts.push(`<span>按排名着色：<span class="mono">${esc(fmtVal(lo && lo.value))}</span><span class="ramp" style="background:linear-gradient(90deg,var(--seq-lo),var(--seq-hi))"></span><span class="mono">${esc(fmtVal(hi && hi.value))}</span>（最优）</span>`);
   } else {
@@ -373,7 +412,8 @@ function renderSummary() {
   const bestV = M.best ? M.best.value : null;
   const testV = m.test_score == null ? null : (M.neg ? -m.test_score : m.test_score);
   const baseV = m.baseline_test == null ? null : (M.neg ? -m.baseline_test : m.baseline_test);
-  const gain = testV != null && baseV != null ? (M.neg ? (baseV - testV) / baseV : (testV - baseV) / Math.abs(baseV)) * 100 : null;
+  let gain = testV != null && baseV != null ? (M.neg ? (baseV - testV) / baseV : (testV - baseV) / Math.abs(baseV)) * 100 : null;
+  if (gain != null && !Number.isFinite(gain)) gain = null;  // no baseline (e.g. FrontierOR runs score it 0)
   const attempts = M.nodes.filter((n) => n.op !== 'seed').length;
   const valid = M.nodes.filter((n) => n.op !== 'seed' && n.value != null).length;
   const status = { completed: '已完成', running: '运行中', incomplete: '未完成', failed: '失败', timeout: '超时' }[m.status] || m.status;
@@ -385,6 +425,16 @@ function renderSummary() {
     ['Token', fmtTok(m.tokens)],
     ['状态', esc(status || '—')],
   ];
+  const gc = m.gate_counts || {};
+  if (m.final_id != null && (!M.best || m.final_id !== M.best.id)) stats.splice(1, 0, ['最终交出（best.py）', `#${m.final_id} <small>不是最高分：最高分的程序没有通过硬约束</small>`]);
+  if (Object.keys(gc).length) {
+    stats.splice(3, 0, ['G2 通过 · 拒绝 · 替补', `${gc['G2 passed'] || 0} · ${gc['G2 rejected'] || 0} · ${gc['G2 stand_in'] || 0}`]);
+    stats.splice(4, 0, ['G4 冠军', String(gc['G4 new_champion'] || 0) + (gc['G4 fallback'] ? ' <small>结束时按失败最少选出</small>' : '')]);
+  }
+  if (M.hasInst) {
+    const att = M.nodes.filter((n) => n.op !== 'seed' && Array.isArray(n.fails));
+    stats.splice(3, 0, ['零失败 / 有逐实例结果', `${att.filter((n) => !n.fails.length).length} / ${att.length}`]);
+  }
   $('summary').innerHTML = stats.map(([k, v]) => `<div class="stat"><span class="k">${k}</span><span class="v">${v}</span></div>`).join('');
   const note = LINEAGE_NOTE[m.lineage];
   $('notice').hidden = !note;
@@ -526,13 +576,15 @@ function renderList() {
       <th class="num"><button type="button" data-sort="id">#${ui.sortBy === 'id' ? ' ↓' : ''}</button></th>
       <th>算子</th><th>生态位</th>
       <th class="num"><button type="button" data-sort="value">${esc(unit)}${ui.sortBy === 'value' ? ' ↓' : ''}</button></th>
-      <th class="num">相对父代</th><th>父代</th><th class="num">调用</th><th>思路</th></tr></thead><tbody>`
+      <th class="num">相对父代</th>${M.hasInst ? '<th class="num">失败</th>' : ''}${Object.keys(M.meta.gate_counts || {}).length ? '<th>判定</th>' : ''}<th>父代</th><th class="num">调用</th><th>思路</th></tr></thead><tbody>`
     + rows.map((n) => `<tr data-id="${n.id}" class="${n.id === ui.selected ? 'sel' : ''}">
       <td class="num">${n.id}</td>
       <td>${esc(OP_NAMES[n.op] || n.op || '—')}</td>
       <td>${n.niche != null && n.niche >= 0 ? n.niche : '—'}</td>
       <td class="num">${n.value == null ? '<span style="color:var(--bad)">无效</span>' : `<span class="sw" style="display:inline-block;width:8px;height:8px;border-radius:50%;margin-right:6px;background:${color(n)}"></span>${fmtVal(n.value)}`}</td>
       <td class="num" style="color:${n.improved == null ? 'inherit' : n.improved ? 'var(--good)' : 'var(--bad)'}">${fmtDelta(n)}</td>
+      ${M.hasInst ? `<td class="num" style="color:${Array.isArray(n.fails) && n.fails.length ? 'var(--bad)' : 'inherit'}">${Array.isArray(n.fails) ? n.fails.length + '/' + n.instances : '—'}</td>` : ''}
+      ${Object.keys(M.meta.gate_counts || {}).length ? `<td>${(n.gates || []).map((g) => esc((GATE_TEXT[gateKey(g)] || [gateKey(g)])[0])).join('，') || '—'}</td>` : ''}
       <td class="mono">${n.parents.map((p) => '#' + p).join(' ') || '—'}</td>
       <td class="num">${n.calls == null ? '—' : n.calls}</td>
       <td class="concept">${esc((n.concept || '').replace(/[*#`]/g, '').slice(0, 120))}</td></tr>`).join('')
@@ -666,10 +718,13 @@ function renderDetail() {
   if (n.op === 'seed') pills.push('<span class="pill mute">起点</span>');
   else if (n.value == null) pills.push('<span class="pill bad">✕ 无效</span>');
   else pills.push('<span class="pill good">✓ 有效</span>');
+  if (n.final) pills.push('<span class="pill best">⚑ 最终交出（best.py）</span>');
   if (n === M.best) pills.push('<span class="pill best">★ 当前最优</span>');
   else if (n.milestone) pills.push('<span class="pill best">刷新过最优</span>');
   if (M.pathIds.has(n.id) && n !== M.best) pills.push('<span class="pill best">在最优路径上</span>');
   if (n.retained === true) pills.push('<span class="pill mute">仍在种群</span>');
+  if (Array.isArray(n.fails)) pills.push(n.fails.length ? `<span class="pill bad">失败 ${n.fails.length}/${n.instances}</span>` : `<span class="pill good">${n.instances} 个实例都没失败</span>`);
+  (n.gates || []).forEach((g) => { const t = GATE_TEXT[gateKey(g)]; if (t) pills.push(`<span class="pill ${t[2]}">${esc(t[0])}</span>`); });
   const niche = n.niche != null && n.niche >= 0 ? `<span class="chip"><span class="sw" style="background:var(${CATS[M.niches.indexOf(n.niche) % CATS.length]})"></span>生态位 ${n.niche}</span>` : '';
   const kv = [];
   if (n.rank) kv.push(['排名', `${n.rank} / ${M.valid.length}`]);
@@ -691,6 +746,8 @@ function renderDetail() {
       ${n.delta != null ? `<span class="delta ${n.improved ? 'good' : n.delta === 0 ? '' : 'bad'}">${n.improved ? '▲ 改进' : n.delta === 0 ? '持平' : '▼ 退步'} ${fmtDelta(n)}（父代 #${parent.id}）</span>` : ''}</div>
     ${kv.length ? `<dl class="kv">${kv.map(([k, v]) => `<dt>${k}</dt><dd>${v}</dd>`).join('')}</dl>` : ''}
     ${n.error ? `<div class="err">${esc(n.error)}</div>` : ''}
+    ${Array.isArray(n.fails) ? `<div class="sec"><h3>逐实例结果 · 失败 ${n.fails.length} / ${n.instances}</h3>${n.fails.length ? `<ul class="fails">${n.fails.map((k) => `<li><b>${esc(k)}</b><span>${esc((n.fail_msgs || {})[k] || '')}</span></li>`).join('')}</ul>` : '<p>所有实例都得到了 checker 接受的解。</p>'}</div>` : ''}
+    ${(n.gates || []).length ? `<div class="sec"><h3>硬约束判定</h3><ul class="gates">${n.gates.map((g) => { const t = GATE_TEXT[gateKey(g)] || [gateKey(g), '', 'mute']; const extra = []; if (Array.isArray(g.failed) && g.failed.length) extra.push('失败的实例：' + g.failed.join(', ')); if (g.kept) extra.push('当时还没有冠军，所以它留在种群'); if (g.failures_n) extra.push(`在 ${g.failures_n} 个成员中比较`); return `<li><span class="when">第 ${g.calls} 次调用</span><span class="pill ${t[2]}">${esc(t[0])}</span> ${esc(t[1])}${extra.length ? `<br><span style="color:var(--ink-2)">${esc(extra.join('；'))}</span>` : ''}</li>`; }).join('')}</ul></div>` : ''}
     ${n.concept ? `<div class="sec"><h3>思路</h3><p>${esc(n.concept.replace(/\*\*/g, ''))}</p></div>` : ''}
     ${hyp ? `<div class="sec"><h3>优化方向（假设）</h3><div class="hyp">${Object.keys(HYP).filter((k) => hyp[k]).map((k) => `<div><b>${HYP[k]}</b>${esc(hyp[k])}</div>`).join('')}</div></div>` : ''}
     ${n.reflection ? `<div class="sec"><h3>优化方向（反思）</h3><p>${esc(n.reflection)}</p></div>` : ''}

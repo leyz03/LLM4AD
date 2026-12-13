@@ -13,6 +13,10 @@ are skipped during discovery unless passed explicitly.
 poll, so the page follows a run in progress; it binds to 127.0.0.1, so on a
 cluster forward the port (ssh -L 8765:localhost:8765 <login node>).
 
+For FrontierOR runs each node also shows which instances failed and why (the per-instance results in
+candidates.jsonl), and for hypoevo_hard the hard-constraint decisions in gates.jsonl (G2 admission, G4 champion
+challenge, G3 counterexamples); the program the run returned (best.py) is marked.
+
 Lineage comes from parent_ids in candidates.jsonl. Older EoH/PartEvo runs did not
 record it; for those, parents are inferred from which earlier programs appear
 verbatim in the generating prompt (llm_trace.jsonl), and the page says so.
@@ -151,6 +155,45 @@ def load_profiler_run(run_dir):
     return {'meta': meta, 'nodes': nodes}
 
 
+MAX_LISTED = 24  # failed instances, or names in a gate decision, kept per candidate
+
+
+def failure_text(run):
+    """One failed instance's status and message, e.g. 'timeout: still running at the time limit of 60 s'."""
+    if not isinstance(run, dict):
+        return str(run)[:200]
+    status, message = str(run.get('status') or ''), str(run.get('message') or '')
+    text = message if message.lower().startswith(status.lower()) else f'{status}: {message}' if message else status
+    return text[:200]
+
+
+def read_gates(path):
+    """HypoEvo's hard-constraint decisions (gates.jsonl, written by hypoevo_hard): ({candidate id: [decision, ...]},
+    {"G2 rejected": count, ...}). Long lists are cut to MAX_LISTED; a decision's dict of counts (G4 fallback) is kept
+    only as its size."""
+    by_id, counts = {}, {}
+    for row in read_jsonl(path):
+        if not isinstance(row, dict) or 'id' not in row or 'gate' not in row:
+            continue
+        entry = {}
+        for k, v in row.items():
+            if k == 'id':
+                continue
+            if isinstance(v, list):
+                entry[k] = v[:MAX_LISTED] + (['…'] if len(v) > MAX_LISTED else [])
+            elif isinstance(v, dict):
+                entry[k + '_n'] = len(v)
+            else:
+                entry[k] = v
+        try:
+            by_id.setdefault(int(row['id']), []).append(entry)
+        except (TypeError, ValueError):
+            continue
+        key = f"{row['gate']} {row.get('decision')}"
+        counts[key] = counts.get(key, 0) + 1
+    return by_id, counts
+
+
 def load_run(run_dir):
     run_dir = Path(run_dir)
     if not (run_dir / 'candidates.jsonl').exists():
@@ -158,6 +201,7 @@ def load_run(run_dir):
     rows = read_jsonl(run_dir / 'candidates.jsonl')
     result = read_json(run_dir / 'result.json')
     trials = {int(t['id']): t for t in read_jsonl(run_dir / 'trials.jsonl')}
+    gates, gate_counts = read_gates(run_dir / 'gates.jsonl')
     parts = run_dir.resolve().parts
     task = result.get('task') or next((p for p in parts if p in METRICS), None)
     nodes, prev_tokens = [], 0
@@ -172,6 +216,13 @@ def load_run(run_dir):
                 'eval_s': finite(row.get('eval_seconds')), 'retained': row.get('retained'),
                 'reflection': row.get('reflection')}
         prev_tokens = total
+        inst = res.get('instances')
+        if isinstance(inst, dict) and inst:  # per-instance results (FrontierOR tasks): which instances failed, and why
+            failed = sorted(k for k, v in inst.items() if not isinstance(v, dict) or v.get('status') != 'ok')
+            node.update(instances=len(inst), fails=failed,
+                        fail_msgs={k: failure_text(inst[k]) for k in failed[:MAX_LISTED]})
+        if node['id'] in gates:
+            node['gates'] = gates[node['id']]
         trial = trials.get(node['id'])
         if trial:
             node['hypothesis'] = trial.get('hypothesis')
@@ -191,6 +242,14 @@ def load_run(run_dir):
                 known.add(pid)
                 nodes.insert(0, {'id': pid, 'parents': [], 'op': 'seed', 'niche': None, 'score': finite(ps),
                                  'concept': '初始程序：最近可行邻居（代码未写入日志）', 'code': None, 'calls': 0})
+    # The program the run returned (best.py): with hard constraints it need not be the top score (a rejected program
+    # can score higher than the stand-in that was kept).
+    final_id = None
+    if (run_dir / 'best.py').exists():
+        final_code = (run_dir / 'best.py').read_text().strip()
+        final = next((n for n in sorted(nodes, key=lambda n: n['id']) if (n.get('code') or '').strip() == final_code), None)
+        if final is not None:
+            final['final'], final_id = True, final['id']
     test = result.get('test') or {}
     base = result.get('baseline_test') or {}
     # Label runs from their task directory down, e.g. tsp/partevo/2024.
@@ -200,7 +259,8 @@ def load_run(run_dir):
             'llm_calls': result.get('llm_calls'), 'tokens': (result.get('usage') or {}).get('total_tokens'),
             'stop_reason': result.get('stop_reason'), 'search_score': finite(result.get('search_score')),
             'test_score': finite(test.get('score')), 'baseline_test': finite(base.get('score')),
-            'lineage': lineage, 'metric': METRICS.get(task, {'name': 'score', 'negate': False})}
+            'lineage': lineage, 'metric': METRICS.get(task, {'name': 'score', 'negate': False}),
+            'gate_counts': gate_counts, 'final_id': final_id}
     if meta['llm_calls'] is None and nodes:
         meta['llm_calls'] = max(n['calls'] or 0 for n in nodes)
         meta['tokens'] = rows[-1].get('total_tokens') if rows else None
