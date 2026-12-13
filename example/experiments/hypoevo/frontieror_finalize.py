@@ -89,11 +89,14 @@ def reevaluate(task, pool, repeats, log=print):
     for c in pool:
         runs = [task.evaluate_program(c['code']) for _ in range(repeats)]
         scores = [r['score'] if r['score'] is not None else 0.0 for r in runs]
-        c.update(mean=statistics.fmean(scores), low=min(scores), scores=scores,
+        # A failure on any instance, small ones included (they may carry no weight in the score), ranks first.
+        failed = sum(r['score'] is None or sum(x['status'] != 'ok' for x in r.get('instances', {}).values())
+                     for r in runs)
+        c.update(mean=statistics.fmean(scores), low=min(scores), scores=scores, failures=failed,
                  statuses=[{n: x['status'] for n, x in r.get('instances', {}).items()} for r in runs],
                  objectives=[{n: x['objective'] for n, x in r.get('instances', {}).items()} for r in runs])
         log(f"  {c['id']}: search {c['search_score']:.4f} -> re-evaluated {', '.join(f'{s:.4f}' for s in scores)}")
-    return max(pool, key=lambda c: (c['mean'], c['low']))
+    return max(pool, key=lambda c: (-c['failures'], c['mean'], c['low']))
 
 
 def main():

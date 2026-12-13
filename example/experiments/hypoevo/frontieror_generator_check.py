@@ -40,7 +40,9 @@ from frontieror_task import FrontierORTask
 
 def panel(slug, runs, extra):
     programs = {f'seed{i}': s['code'] for i, s in enumerate(json.loads((HERE / f'seeds/frontieror_{slug}_2024.json').read_text()))}
-    for item in extra:  # <task>/<method>/<seed>:<id or "best">, under runs; the task's suffix names the arm: _gen B, _gen2 B2
+    # <task>/<method>/<seed>:<id or "best">, under runs. The task's suffix names the arm: none A, _gen B, _gen2 B2, and any
+    # other suffix itself (hoffman1993_size: size), so two arms of one seed never share a name.
+    for item in extra:
         folder, cid = item.rsplit(':', 1)
         best = (runs / folder / 'best.py').read_text().strip() if cid == 'best' else None
         cand = next(c for c in map(json.loads, (runs / folder / 'candidates.jsonl').open())
@@ -48,7 +50,7 @@ def panel(slug, runs, extra):
         cid = cand['id']
         task, seed = Path(folder).parts[-3], Path(folder).parts[-1]
         suffix = task[len(slug):]
-        arm = 'B' + suffix[len('_gen'):] if suffix.startswith('_gen') else 'A'
+        arm = 'B' + suffix[len('_gen'):] if suffix.startswith('_gen') else suffix.lstrip('_') or 'A'
         programs[f"{arm}/{seed}#{cid}"] = cand['code']
     return programs
 
@@ -94,9 +96,12 @@ def main():
 
     task = copy.copy(FrontierORTask(slug, {'kind': 'frontieror', 'slug': slug, 'reference': f'frontieror/references/{slug}.json'}))
     solver = reference_solver(slug, limit=args.reference_limit)
+    # Without a reference solver (every problem but hoffman1993) nothing is filtered and C4 is not checked: the panel
+    # still compares programs on fresh instances, which is what frontieror_size_report.py needs.
     if solver is None:
-        raise ValueError(f'{slug} has no reference solver (frontieror/reference_solvers/{slug}.py)')
-    solver_code = task.validate(solver['code'])
+        print(f'{slug} has no reference solver (frontieror/reference_solvers/{slug}.py): every instance is kept and '
+              'C4 is not checked', flush=True)
+    solver_code = task.validate(solver['code']) if solver else None
     programs = {k: task.validate(v) for k, v in panel(slug, args.runs, args.extra).items()}
     unique, aliases = {}, {}
     for k, v in programs.items():  # a run's best.py can be a seed: keep one copy
@@ -128,11 +133,14 @@ def main():
     verdict['C2 valid'] = invalid == 0 and rejected_built == 0
     print(f'C2: {invalid} instances missing schema fields, {rejected_built} built solutions rejected', flush=True)
     task.references = {m['name']: 1.0 for made in batches for m in made}
-    work = [(m, '_solver', solver_code, args.reference_limit) for made in batches for m in made]
+    work = [(m, '_solver', solver_code, args.reference_limit) for made in batches for m in made] if solver else []
     with ThreadPoolExecutor(args.jobs) as pool:
         runs = list(pool.map(lambda w: task.run_instance(w[2], w[0]['name'], w[0]['path'], w[3]), work))
     for (m, *_), r in zip(work, runs):
         m['solver'] = {'status': r['status'], 'objective': r['objective'], 'wall_s': r['wall_s']}
+    for made in batches if solver is None else []:
+        for m in made:
+            m['solver'] = {'status': 'ok', 'objective': None, 'wall_s': 0.0, 'skipped': True}
     kept = [[m for m in made if m['solver']['status'] == 'ok'][:args.count] for made in batches]
     work = [(m, label, code, args.time_limit) for part in kept for m in part for label, code in programs.items()]
     with ThreadPoolExecutor(args.jobs) as pool:

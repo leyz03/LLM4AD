@@ -1,0 +1,84 @@
+{
+  "protocol_version": 1,
+  "tasks": [
+    "hoffman1993_size",
+    "hoffman1993_nosize",
+    "fischetti1998_size",
+    "fischetti1998_nosize"
+  ],
+  "methods": [
+    "hypoevo_hard"
+  ],
+  "seeds": [
+    2024,
+    2025
+  ],
+  "max_calls": 50,
+  "population_size": 8,
+  "partitions": 2,
+  "summary_interval": 6,
+  "operators": [
+    "reflection",
+    "summary",
+    "cross"
+  ],
+  "task_specs": {
+    "hoffman1993_size": {
+      "kind": "frontieror",
+      "slug": "hoffman1993",
+      "reference": "frontieror/references/hoffman1993.json",
+      "time_scale": 1.0,
+      "smoke": {
+        "time_scale": 0.1
+      },
+      "seed_population": "seeds/frontieror_hoffman1993_{seed}.json",
+      "generated": "outputs/frontieror_generated/hoffman1993_2027"
+    },
+    "hoffman1993_nosize": {
+      "kind": "frontieror",
+      "slug": "hoffman1993",
+      "reference": "frontieror/references/hoffman1993.json",
+      "time_scale": 1.0,
+      "smoke": {
+        "time_scale": 0.1
+      },
+      "seed_population": "seeds/frontieror_hoffman1993_{seed}.json",
+      "generated": "outputs/frontieror_generated/hoffman1993_2027",
+      "size_weights": null,
+      "size_prompt": false
+    },
+    "fischetti1998_size": {
+      "kind": "frontieror",
+      "slug": "fischetti1998",
+      "reference": "frontieror/references/fischetti1998.json",
+      "time_scale": 1.0,
+      "smoke": {
+        "time_scale": 0.1
+      },
+      "seed_population": "seeds/frontieror_fischetti1998_{seed}.json",
+      "generated": "outputs/frontieror_generated/fischetti1998_2027"
+    },
+    "fischetti1998_nosize": {
+      "kind": "frontieror",
+      "slug": "fischetti1998",
+      "reference": "frontieror/references/fischetti1998.json",
+      "time_scale": 1.0,
+      "smoke": {
+        "time_scale": 0.1
+      },
+      "seed_population": "seeds/frontieror_fischetti1998_{seed}.json",
+      "generated": "outputs/frontieror_generated/fischetti1998_2027",
+      "size_weights": null,
+      "size_prompt": false
+    }
+  },
+  "llm": {
+    "temperature": 1.0,
+    "max_tokens": 16384,
+    "timeout": 600,
+    "enable_thinking": false
+  },
+  "worker_timeout": 43200,
+  "provider": "deepseek",
+  "llm_retries": 3
+}

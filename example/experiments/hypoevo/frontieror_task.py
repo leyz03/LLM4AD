@@ -16,9 +16,16 @@ cores no other evaluation on the node holds, and a peak resident memory over 4 G
 the program; here it is found after the run).
 
 Score of an instance: the challenge's formula, the ratio to the reference oriented so that higher is better, at most
-2; a timeout, crash, bad output or infeasible solution scores 0. The program's score is the mean over instances, so a
-program that fails everywhere scores 0 and stays valid, as on the leaderboard. Only the interface gate (signature,
-top-level statements, modules) makes a candidate invalid.
+2; a timeout, crash, bad output or infeasible solution scores 0. The program's score is the mean over instances weighted
+by size class (size_weights), so a program that fails everywhere scores 0 and stays valid, as on the leaderboard. Only
+the interface gate (signature, top-level statements, modules) makes a candidate invalid.
+
+Size: every instance is 'small' or 'large'. Public instances named tiny_* are small, other public ones large; generated
+ones take the generator's label (kind 'small'). By default only large instances count in the search score: every
+program scores full marks on the tiny public instance, and the challenge's hidden instances are large, so an equal mean
+gave half the score to an instance that tells programs apart by failures alone. A failure on a small instance still
+scores 0 there and is still a failure for HypoEvo's G2. The prompt lists each instance with its size class and its
+dimensions, and asks for one solve() that dispatches on size.
 
 Imports and helpers must sit inside `solve`: EoH and PartEvo keep only the entry function's body (SampleTrimmer), so
 the gate holds HypoEvo to the same shape and the task description asks for it.
@@ -37,6 +44,11 @@ A task spec (config["task_specs"][name]) with "kind": "frontieror":
                 takes its own 2 cores and waits while none are free: a job needs 2 x instances x runs at once cores
   stage_local   run from node-local copies of the environment and problem files (default true; $FRONTIEROR_CACHE)
   baseline      program file for the fallback candidate (default: the template, which scores 0)
+  sizes         {instance name: 'small' or 'large'}, overriding the size class of public instances
+  size_weights  {'small': w, 'large': w} for the search score (default {'small': 0, 'large': 1}); null: plain mean.
+                When the instances evaluated have no weight in total (only small ones), the plain mean is used
+  size_prompt   list the instances with their sizes in the task description and ask for dispatch on size (default
+                true). With size_weights null and size_prompt false the task is as before size classes existed
   smoke         spec keys merged in for --smoke runs
 """
 from __future__ import annotations
@@ -115,7 +127,15 @@ limit below time_limit_s and let it use at most 2 threads.
 - Put every import and every helper function or class inside the body of solve; nothing else may appear at top \
 level. Only these modules are available: {modules}. Gurobi, CPLEX and other commercial solvers are not installed.
 - The program runs on Python {python_version}; use syntax that Python 3.11 also accepts.
-- Do not read or write files or print: the harness reads the instance, calls solve and writes its result.'''
+- Do not read or write files or print: the harness reads the instance, calls solve and writes its result.{size_section}'''
+
+SIZE_SECTION = '''
+
+Instances differ widely in size, and one program must handle all of them. The search runs your program on these instances (size class: dimensions, time limit):
+{instance_table}
+{weight_note}Dispatch on size inside solve: read the instance's dimensions first and pick a method that fits them and time_limit_s; choose the threshold from the dimensions, never from instance names.
+- Small instances: solve exactly (MIP/CP model or exact search) and return as soon as optimality is proven.
+- Large instances: build a feasible solution quickly with a construction heuristic, then improve it with local search or large neighbourhood search until the time budget is used up. An exact component on a large instance (a MIP over a subproblem, a CP-SAT call) needs its own time cap, well below time_limit_s, and the heuristic solution as fallback.'''
 
 
 def data_loader(starter):
@@ -142,6 +162,48 @@ def instance_score(objective, reference, direction):
     else:
         score = 2.0 if (objective < reference) == minimize else 0.0
     return min(2.0, score)
+
+
+SIZE_WEIGHTS = {'small': 0.0, 'large': 1.0}
+# Integer fields that give an instance's size: n, num_*, number_of_* at any depth up to 3, except identifiers.
+SIZE_FIELD_SKIP = ('seed', 'instance_id', 'id')
+
+
+def size_class(name, generated_kind=None, override=None):
+    """'small' or 'large'. override: the spec's sizes; generated_kind: the generator's kind for generated ones."""
+    if override and name in override:
+        if override[name] not in ('small', 'large'):
+            raise ValueError(f'size of {name} must be small or large, not {override[name]!r}')
+        return override[name]
+    if generated_kind is not None:
+        return 'small' if generated_kind == 'small' else 'large'
+    return 'small' if name.startswith('tiny') else 'large'
+
+
+def dimensions(instance, depth=3):
+    """The size fields of a parsed instance, as 'key=value' text: integers named n, num_* or number_of_*."""
+    found = {}
+
+    def walk(x, level):
+        if not isinstance(x, dict) or level > depth:
+            return
+        for k, v in x.items():
+            key = str(k)
+            if isinstance(v, dict):
+                walk(v, level + 1)
+            elif (type(v) is int and key not in SIZE_FIELD_SKIP and key not in found and
+                  (key == 'n' or key.startswith(('num_', 'number_of_')))):
+                found[key] = v
+    walk(instance, 1)
+    return ', '.join(f'{k}={v}' for k, v in found.items())
+
+
+def weighted_mean(scores, weights):
+    """scores {name: score}; weights {name: weight} or None. The plain mean without weights or with none in total."""
+    total = sum(weights.get(n, 1.0) for n in scores) if weights else 0.0
+    if total <= 0:
+        return sum(scores.values()) / len(scores)
+    return sum(weights.get(n, 1.0) * s for n, s in scores.items()) / total
 
 
 def finite_number(value):
@@ -377,6 +439,7 @@ class FrontierORTask(Evaluation):
             raise ValueError('time_scale must be positive')
         self.instances = [(n, problem_dir / 'instances' / index[n]['file'],
                            max(1, round(int(index[n]['time_limit_s']) * scale))) for n in chosen]
+        self.sizes = {n: size_class(n, override=opts.get('sizes')) for n in chosen}
         if not opts.get('reference'):
             raise ValueError(f'{name}: give "reference", a file of reference objectives per instance')
         self.reference_file = (HERE / opts['reference']).resolve()
@@ -396,6 +459,8 @@ class FrontierORTask(Evaluation):
             if not extra or {i['name'] for i in extra} & set(self.references):
                 raise ValueError(f'{folder}: no {split} instances, or names that clash with public ones')
             self.instances += [(i['name'], folder / i['file'], max(1, round(i['time_limit_s'] * scale))) for i in extra]
+            self.sizes.update({i['name']: size_class(i['name'], i.get('kind', 'large'), opts.get('sizes'))
+                               for i in extra})
             self.references.update({i['name']: float(i['reference']) for i in extra})
             known = json.loads((folder / 'solutions.json').read_text())
             self.solutions = {n: known[n] for n in self.references if n in known}
@@ -417,13 +482,33 @@ class FrontierORTask(Evaluation):
         if type(self.instance_jobs) is not int or self.instance_jobs < 1:
             raise ValueError('instance_jobs must be a positive integer')
         self.data_loader = data_loader(self.starter)
+        weights = opts.get('size_weights', SIZE_WEIGHTS)
+        if weights is not None and (set(weights) - {'small', 'large'} or
+                                    any(not finite_number(w) or w < 0 for w in weights.values())):
+            raise ValueError('size_weights must map small and large to non-negative numbers')
+        self.size_weights = None if weights is None else {**SIZE_WEIGHTS, **weights}
+        self.weights = None if weights is None else {n: self.size_weights[c] for n, c in self.sizes.items()}
+        self.dims = {}
+        for n, path, _ in self.instances:
+            try:
+                self.dims[n] = dimensions(json.loads(path.read_text()))
+            except ValueError:
+                self.dims[n] = ''
+        table = '\n'.join(f'- {n} ({self.sizes[n]}: {self.dims[n] or "see the instance"}; {t} s)'
+                          for n, _, t in self.instances)
+        counted = sorted({c for c in self.sizes.values() if self.weights and self.size_weights[c] > 0})
+        weight_note = ('' if self.weights is None or set(counted) == set(self.sizes.values()) or not counted else
+                       f'Only the {" and ".join(counted)} instances count in the score; on the others a program must '
+                       'still return a feasible solution: a failure there counts against the program.\n')
 
         template = TEMPLATE.strip() + '\n'
         super().__init__(template_program=template,
                          task_description=DESCRIPTION.format(
                              description=meta['description'].strip(), instance_schema=meta['instance_schema'],
                              solution_schema=meta['solution_schema'], direction=self.direction,
-                             modules=', '.join(self.allowed_modules), python_version=self.python_version),
+                             modules=', '.join(self.allowed_modules), python_version=self.python_version,
+                             size_section=SIZE_SECTION.format(instance_table=table, weight_note=weight_note)
+                             if opts.get('size_prompt', True) else ''),
                          timeout_seconds=None, safe_evaluate=True, fork_proc=False, exec_code=False)
         # The sum also covers instances that run one after the other because too few cores are free.
         self.timeout_seconds = sum(t + CHECKER_TIMEOUT_S for _, _, t in self.instances) + STARTUP_SECONDS
@@ -435,7 +520,8 @@ class FrontierORTask(Evaluation):
                   'instances': [[n, sha256(p), t] for n, p, t in self.instances], 'references': self.references,
                   'data_loader_sha256': hashlib.sha256(self.data_loader.encode()).hexdigest(),
                   'python_version': self.python_version, 'packages': image['packages'],
-                  'pin_cpus': self.pin_cpus, 'memory_mb': self.memory_mb}
+                  'pin_cpus': self.pin_cpus, 'memory_mb': self.memory_mb,
+                  'sizes': self.sizes, 'size_weights': self.size_weights}
         self.protocol_id = hashlib.sha256(json.dumps(config, sort_keys=True).encode()).hexdigest()
 
     def validate(self, code):
@@ -484,9 +570,9 @@ class FrontierORTask(Evaluation):
         with ThreadPoolExecutor(max_workers=self.instance_jobs) as pool:
             results = pool.map(lambda instance: self.run_instance(code, *instance), chosen)
             runs = {name: result for (name, _, _), result in zip(chosen, results)}
-        result = {'score': sum(r['score'] for r in runs.values()) / len(runs),
+        result = {'score': weighted_mean({n: r['score'] for n, r in runs.items()}, self.weights),
                   'instance_scores': {f'{protocol}:{n}': r['score'] for n, r in runs.items()},
-                  'protocol_id': protocol, 'instances': runs,
+                  'protocol_id': protocol, 'instances': runs, 'instance_weights': self.weights,
                   'feasible_instances': sum(r['status'] == 'ok' for r in runs.values())}
         if not result['feasible_instances']:
             first = next(iter(runs.values()))
@@ -532,7 +618,7 @@ class FrontierORTask(Evaluation):
             return {**solution, 'status': status, 'message': message, 'objective': objective, 'reference': reference,
                     'score': instance_score(objective if status == 'ok' else None, reference, self.direction),
                     'wall_s': round(wall, 3), 'time_limit_s': limit, 'peak_mb': round(peak_mb, 1),
-                    'cpus': cpus}
+                    'cpus': cpus, 'size': self.sizes[name], 'dims': self.dims[name]}
         finally:
             writable(work)
             shutil.rmtree(work, ignore_errors=True)

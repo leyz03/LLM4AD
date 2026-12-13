@@ -26,6 +26,7 @@
 | 准备生成实例（搜索集和确认集） | `frontieror_prepare.py` |
 | 生成器验收（不调用 LLM） | `frontieror_generator_check.py` |
 | 选出程序，写回 starter 并测试 | `frontieror_finalize.py` |
+| 按实例规模统计失败数和分数 | `frontieror_size_report.py` |
 | 公开实例的参考值、参考求解器 | `frontieror/references/`、`frontieror/reference_solvers/` |
 | 配置示例 | `config_frontieror.json`（1 道题）、`config_frontieror_round.json`（6 道练习题）、`config_frontieror_hard.json`（硬约束） |
 | 测试 | `test_*.py`（见第 3 节） |
@@ -72,10 +73,10 @@ cd example/experiments/hypoevo
 ```bash
 PYTHONHASHSEED=0 ../../../.venv-hypoevo/bin/python -m pytest -q \
     test_hypoevo.py test_constraints.py test_explore.py test_llm_provider.py \
-    test_tasks.py test_partevo.py test_tsp_eohs.py test_frontieror.py
+    test_tasks.py test_partevo.py test_tsp_eohs.py test_frontieror.py test_sizes.py
 ```
 
-应该是 **140 passed**，约 5 分钟。`test_frontieror.py` 要用到初始化过的 starter，没有 starter 时会跳过（skipped）。
+应该是 **149 passed**，约 5 分钟。`test_frontieror.py` 要用到初始化过的 starter，没有 starter 时会跳过（skipped）。
 
 | 文件 | 测的是什么 |
 |---|---|
@@ -85,6 +86,7 @@ PYTHONHASHSEED=0 ../../../.venv-hypoevo/bin/python -m pytest -q \
 | `test_llm_provider.py` | `.env` 解析、DeepSeek 请求格式、回复被截断时的处理 |
 | `test_tasks.py` | 把任意 LLM4AD 任务接进实验框架（`tasks.py`） |
 | `test_partevo.py`、`test_tsp_eohs.py` | PartEvo 生态位、TSP 任务的计分 |
+| `test_sizes.py` | 实例规模：大小分类、按规模加权的搜索分、提示词里的实例表、按规模统计失败（用一个假 starter，不需要真实 starter） |
 | `test_frontieror.py` | 比赛任务：计分公式、checker、失败记 0 分、程序接口检查、绑核与内存上限、种子生成的修复循环、写回 starter |
 
 在集群上，测试和下面的冒烟运行都请放到计算节点上跑（例如 `srun ... bash -c '...'`），不要在登录节点上跑。
@@ -183,6 +185,30 @@ $PY frontieror_finalize.py --config <你的配置> --task hoffman1993 \
 ```
 
 比较 hoffman1993 这类“经常交不出可行解”的题时，以**失败数**为主要指标，因为官方计分中失败直接记 0 分。
+
+## 6b. 按实例规模分派（2026-12-13）
+
+仍然只交一个 `solve.py`，由程序自己按规模分派；不拆成按规模分组的几条独立演化。原因：LLM 调用要分给几组，每组实例太少（少于 5 个时 Wilcoxon 检验通不过），合并后还要再验证；组边界只能猜，手写阈值也可能不算“由工作流产出”。
+
+- **每个实例都有规模标签。** 公开实例里名字以 `tiny` 开头的算 small，其余算 large；生成实例沿用生成器的 `kind`（每 4 个里有 1 个 small）。spec 里的 `"sizes": {"实例名": "small"}` 可以覆盖。每个实例还会从 JSON 里提取规模字段（`n`、`num_*`、`number_of_*`），例如 `num_rows=60, num_cols=180`。
+- **搜索分以大实例为主。** 默认 `"size_weights": {"small": 0, "large": 1}`：小实例不计分，但小实例失败仍然是失败，G2 照样拒绝，`frontieror_finalize.py` 选程序时也把失败数放在第一位。如果评测的实例全是小的，就退回普通平均。权重写进了 `protocol_id`，新旧分数不会被混在一起比较。
+- **提示词里有每个实例的规模。** 任务描述末尾列出搜索实例（规模类别、规模字段、时限），并要求按规模分派：小实例精确求解、证明最优就提前返回；大实例先用构造启发式得到可行解，再用局部搜索或 LNS 改进；大实例上的精确部分（子问题 MIP、CP-SAT）要单独设时间上限，并以启发式解兜底；阈值要根据规模字段选，不能根据实例名。HypoEvo 的结果概况和修复请求里，每个实例后面也会标出 `(large: n=200)` 这样的规模。
+- **回到旧行为：** `"size_weights": null, "size_prompt": false`。
+
+**测定效果（A/B）。** `config_frontieror_size_ab.json` 里，hoffman1993 和 fischetti1998 各有两组：`<题目>_size`（新规则）和 `<题目>_nosize`（旧规则）。两组用同一份种子文件、同样的生成实例和预算，只有计分和提示词不同。
+
+```bash
+# 1. 两组搜索（需要先有种子文件和生成实例，见第 4、6 节）
+$PY run_experiment.py --run --config config_frontieror_size_ab.json --output-dir outputs/size_ab --jobs 4
+# 2. 把四个 run 的 best 放进同一个面板，在两批全新的生成实例上测（不调 LLM）
+$PY frontieror_generator_check.py --task hoffman1993 --seeds 3005 3006 --pool 100 --count 60 --runs outputs \
+    --extra size_ab/hoffman1993_size/hypoevo_hard/2024:best size_ab/hoffman1993_size/hypoevo_hard/2025:best \
+            size_ab/hoffman1993_nosize/hypoevo_hard/2024:best size_ab/hoffman1993_nosize/hypoevo_hard/2025:best
+# 3. 按规模数失败
+$PY frontieror_size_report.py --check outputs/frontieror_generator_check/hoffman1993/report.json
+```
+
+面板里两组程序分别叫 `size/<seed>#<id>` 和 `nosize/<seed>#<id>`。主要看**大实例上的失败数**，其次看大实例的平均分。fischetti1998 同样操作；它没有参考求解器，`frontieror_generator_check.py` 会保留全部生成实例，C4 不检查。种子 2024、2025 各跑一次只够看方向；要下结论需要更多种子。
 
 ## 7. 进化路径可视化（演化树网页）
 

@@ -36,6 +36,23 @@ class Constraints:
     max_example_chars: int = 24000  # an instance or solution longer than this is not shown to the model
 
 
+def weighted_score(result):
+    """The mean of the instances' scores with the task's weights (result['instance_weights'], by instance name), as the
+    task computed result['score']; the plain mean when it gives none or no weight in total."""
+    runs, weights = result['instances'], result.get('instance_weights')
+    total = sum(weights.get(n, 1.0) for n in runs) if weights else 0.0
+    if total <= 0:
+        return fmean(r['score'] for r in runs.values())
+    return sum(weights.get(n, 1.0) * r['score'] for n, r in runs.items()) / total
+
+
+def size(run):
+    """' (large: n=200)' for a run whose task gave the instance's size class and dimensions, else ''."""
+    if not run.get('size'):
+        return ''
+    return f" ({run['size']}" + (f": {run['dims']})" if run.get('dims') else ')')
+
+
 def failures(result):
     """{instance: run} of the runs that were not accepted."""
     return {n: r for n, r in (result.get('instances') or {}).items() if r['status'] != 'ok'}
@@ -54,7 +71,7 @@ def failure_report(result, limit=4, unsolved=()):
         lines[0] = (f'{len(failed)} of {len(runs)} instances failed. A failure on {", ".join(hard)} does not reject a '
                     'program, because no program has solved it yet; any other failure does.')
     for name, r in list(failed.items())[:limit]:
-        lines.append(f"- {name}: {r['status']} after {r['wall_s']:.1f} s. {r['message'].strip()[-900:]}")
+        lines.append(f"- {name}{size(r)}: {r['status']} after {r['wall_s']:.1f} s. {r['message'].strip()[-900:]}")
     if len(failed) > limit:
         lines.append(f'- and {len(failed) - limit} more')
     passed = [n for n in runs if n not in failed]
@@ -74,6 +91,8 @@ def merge(first, again, weight=1):
         new = again['instances'][n]
         run = old if old['status'] != 'ok' else new
         merged['instances'][n] = {**run, 'score': mean(old['score'], new['score'])}
+    if merged['instances'] and len(merged['instances']) == len(merged['instance_scores']):
+        merged['score'] = weighted_score(merged)
     merged['feasible_instances'] = sum(r['status'] == 'ok' for r in merged['instances'].values())
     return merged
 
@@ -136,7 +155,7 @@ def profile(result, known, limit=30):
     lines = []
     for name, r in list((result.get('instances') or {}).items())[:limit]:
         best = known.best.get(name)
-        lines.append(f"- {name}: " + (f"objective {r['objective']:g}, score {r['score']:.4f}" if r['status'] == 'ok'
+        lines.append(f"- {name}{size(r)}: " + (f"objective {r['objective']:g}, score {r['score']:.4f}" if r['status'] == 'ok'
                                       else f"{r['status']}") +
                      (f", best known solution scores {best['score']:.4f}" if best else ''))
     return '\n'.join(lines)

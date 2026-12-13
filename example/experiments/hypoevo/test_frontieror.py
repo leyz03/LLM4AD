@@ -59,7 +59,9 @@ def test_feasible_program_scores_ratio_to_reference(task):
     for name, run in result['instances'].items():
         assert run['status'] == 'ok' and run['score'] == run['objective'] / run['reference']
         assert result['instance_scores'][f'{task.protocol_id}:{name}'] == run['score']
-    assert result['score'] == pytest.approx(sum(r['score'] for r in result['instances'].values()) / 2)
+    # Only the large instance counts in the score by default (size_weights); tiny is small.
+    assert result['score'] == pytest.approx(result['instances']['large_instance_1']['score'])
+    assert result['instances']['tiny_instance']['size'] == 'small' and 'n=' in result['instances']['large_instance_1']['dims']
 
 
 def test_failures_score_zero_but_stay_valid(task):
