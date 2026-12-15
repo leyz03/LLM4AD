@@ -398,6 +398,9 @@ flowchart TB
 - **M3 实例生成器只覆盖 4 道练习题。** Stage 1 都是新题，没有生成器的题，G2 只能在 1–2 个公开实例上检查，G4 也没有确认实例。需要让 LLM 写生成器，或者改用公开数据集里的实例（要全队先商量）。
 - **M4 没有参考值的题会被排除。** `frontieror_round.py` 会直接跳过这种题，等于 0 分。应改用目前最好的可行解当临时参考值。
 - **M5 没有保底程序。** 种子全部失败时，这道题就没有程序可交。需要换更强的模型或增加修复次数，先交一个简单但可行的程序。
+- **运行时兜底（harness）写好了，还没有用到提交上。** `frontieror/harness.py` 作为 `solve.py` 运行，进化出的程序改名为 `candidate.py`，由它在子进程里启动。程序崩溃、超时、超内存或者交出不可行解时，改交备用程序 `fallback.py` 的解。
+  - 本地试用：在题目的 spec 里加 `"harness": {"fallback": "<备用程序文件>", "validator": "checker"}`，路径相对 `example/experiments/hypoevo/`。不写这一项，评测和以前完全一样。`"checker"` 用的是官方 checker，只能用于本地测量，不能提交。
+  - 还缺：用以前失败过的程序测量能救回多少；在官方沙盒里校准时间参数（现在是估计值）；让 `frontieror_finalize.py` 写出这几个文件；把失败信息和调用栈反馈给搜索；向主办方确认允许这样包装。
 - **M6 10 秒和 5 分钟两档时限没有适配。** G3 用 0.2 倍时限对比，10 秒的题只剩 2 秒；5 分钟的题评测耗时是现在的 5 倍。要按时限分别设置对比比例、实例数和调用次数。
 - **G2 会被谁都解不出的实例卡住**（第 10 节）。打算的改法：在所有已测程序都失败的实例上失败，不再阻止程序进入种群；失败实例完全相同、分数更高的程序也能进入。
 - **M7 提交记录。** 练习阶段已经正式提交两次：12-09 总分 0.7807，12-11 总分 0.8095。还缺一个固定流程，记录每次提交的各题程序版本和官方得分。
@@ -459,7 +462,7 @@ cd example/experiments/hypoevo
 PYTHONHASHSEED=0 ../../../.venv-hypoevo/bin/python -m pytest -q test_*.py
 ```
 
-结果应该是 **161 passed**，约 5 分钟（2026-12-12 在新 clone 上实测）。`test_frontieror.py` 需要初始化过的 starter，没有时这部分会跳过（skipped），通过数相应变少。
+结果应该是 **179 passed**，约 5 分钟（2026-12-15 实测）。`test_frontieror.py` 需要初始化过的 starter，没有时这部分会跳过（skipped），通过数相应变少。
 
 | 文件 | 测的是什么 |
 |---|---|
@@ -470,6 +473,7 @@ PYTHONHASHSEED=0 ../../../.venv-hypoevo/bin/python -m pytest -q test_*.py
 | `test_tasks.py` | 把任意 LLM4AD 任务接进实验框架（`tasks.py`） |
 | `test_partevo.py`、`test_tsp_eohs.py` | PartEvo 的生态位、TSP 任务的计分 |
 | `test_frontieror.py` | 比赛任务：计分公式、checker、失败记 0 分、接口检查、绑核和内存上限、种子的修复循环、写回 starter |
+| `test_frontieror_harness.py` | 运行时兜底：故意制造卡死、异常、爆内存、不可行解等故障，检查 harness 按时交出正确的解 |
 | `test_harness_interface.py` | EoH/PartEvo 重建程序时保留用到的顶层 import、CVRP 模板的容量注解、允许模块的列表对每种方法都一样 |
 | `test_mec.py` | MEC 评测器（生态位实验用的任务）：评测次数上限、越界查询、失败分类 |
 

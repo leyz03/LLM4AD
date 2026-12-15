@@ -239,3 +239,31 @@ def test_finalize_collects_distinct_programs(tmp_path):
     assert from_fake_llm(run)  # unknown provenance counts as fake
     (tmp_path / 'out' / 'resolved_config.json').write_text(json.dumps({'backend': 'https'}))
     assert not from_fake_llm(run)
+
+
+def test_harness_rescues_crashes_hangs_and_misreported_objectives():
+    """The runtime harness (README §25) with the greedy fixture as fallback and the checker as validator."""
+    config = {'margin_frac': 0, 'margin_min_s': 0.5, 'finish_s': 1.0, 'fallback_reserve_frac': 0,
+              'fallback_reserve_min_s': 1.5}
+    spec = {**SPEC, 'time_scale': 0.1, 'harness': {'fallback': 'frontieror/fixtures/fischetti1998_greedy.py',
+                                                   'validator': 'checker', 'config': config}}
+    task, plain = FrontierORTask('fischetti1998', spec), FrontierORTask('fischetti1998', {**SPEC, 'time_scale': 0.1})
+    assert task.protocol_id != plain.protocol_id
+    with pytest.raises(ValueError, match='unknown keys'):
+        FrontierORTask('fischetti1998', {**spec, 'harness': {'fallbak': 'x.py'}})
+    greedy = plain.evaluate_program(GREEDY)['instances']
+    cases = {
+        'fallback': [HEADER + '    raise RuntimeError("boom")\n', HEADER + '    import time\n    time.sleep(30)\n'],
+        # The validator's objective replaces the misreported one, so the checker accepts the candidate's tour.
+        'candidate': [GREEDY.replace("'objective_value': float(", "'objective_value': 2 * float(")],
+    }
+    for source, programs in cases.items():
+        for code in programs:
+            for name, run in task.evaluate_program(code)['instances'].items():
+                report = run['harness']
+                assert run['status'] == 'ok' and report['source'] == source, (name, run['message'], report)
+                assert run['score'] == pytest.approx(greedy[name]['score'])
+                assert report['validated'] and run['wall_s'] < run['time_limit_s']
+    hang = task.evaluate_program(cases['fallback'][1])['instances']['tiny_instance']['harness']
+    assert hang['programs']['candidate']['status'] == 'stopped_for_fallback' and 'time.sleep' not in hang['stack']
+    assert 'in solve' in hang['stack'] and '/work/' in hang['stack']

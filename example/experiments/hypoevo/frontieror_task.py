@@ -37,6 +37,12 @@ A task spec (config["task_specs"][name]) with "kind": "frontieror":
                 takes its own 2 cores and waits while none are free: a job needs 2 x instances x runs at once cores
   stage_local   run from node-local copies of the environment and problem files (default true; $FRONTIEROR_CACHE)
   baseline      program file for the fallback candidate (default: the template, which scores 0)
+  harness       run each program under the runtime harness (frontieror/harness.py, README §25): solve.py is the
+                harness and the program is candidate.py. A dict with, all optional: "config" (harness.json settings;
+                "direction" is the problem's), "fallback" (a program file run when the candidate has no accepted
+                solution), "validator" (a file defining check(instance, solution), or "checker": the problem's own
+                checker, for local measurements only, never submitted). Each instance's result gets "harness", the
+                harness's report and the stack dumps it asked for.
   smoke         spec keys merged in for --smoke runs
 """
 from __future__ import annotations
@@ -166,8 +172,11 @@ def writable(folder):
             path.chmod(stat.S_IRWXU)
 
 
-def tree_rss_mb(pid):
-    """Resident memory in MB of a process and its descendants (/proc), the sum a container's memory limit counts."""
+def tree_rss_mb(pid, field='rss'):
+    """Memory in MB of a process and its descendants (/proc), the sum a container's memory limit counts. field 'rss'
+    (VmRSS) counts a page shared by several processes, such as a forked child's copy-on-write pages, once per process;
+    'pss' (smaps_rollup) splits it among them, so the sum counts it once, as a cgroup charges it, but costs more."""
+    path, key = ('status', 'VmRSS:') if field == 'rss' else ('smaps_rollup', 'Pss:')
     total_kb, stack, seen = 0, [pid], set()
     while stack:
         p = stack.pop()
@@ -175,8 +184,8 @@ def tree_rss_mb(pid):
             continue
         seen.add(p)
         try:
-            with open(f'/proc/{p}/status') as f:
-                total_kb += next((int(line.split()[1]) for line in f if line.startswith('VmRSS:')), 0)
+            with open(f'/proc/{p}/{path}') as f:
+                total_kb += next((int(line.split()[1]) for line in f if line.startswith(key)), 0)
             for task in os.listdir(f'/proc/{p}/task'):
                 with open(f'/proc/{p}/task/{task}/children') as f:
                     stack += [int(c) for c in f.read().split()]
@@ -185,17 +194,22 @@ def tree_rss_mb(pid):
     return total_kb / 1024
 
 
-def run(command, cwd, env, timeout, log, sample_s=0.05):
+def run(command, cwd, env, timeout, log, sample_s=0.05, confirm_above=None):
     """(exit code, or None at the timeout; peak resident memory in MB of the process tree, sampled every sample_s
-    seconds after exec, so the harness's own memory, which a forked child shares until exec, is not counted). The
-    process group is killed either way, which also stops what the program left running."""
+    seconds after exec, so the harness's own memory, which a forked child shares until exec, is not counted). A
+    sample over confirm_above MB is measured again with Pss, which counts pages shared inside the tree once (the
+    runtime harness forks the program). The process group is killed either way, which also stops what the program
+    left running."""
     with log.open('wb') as out:
         process = subprocess.Popen(command, cwd=cwd, env=env, stdout=out, stderr=subprocess.STDOUT,
                                    stdin=subprocess.DEVNULL, start_new_session=True)
         deadline, peak = time.monotonic() + timeout, 0.0
         try:
             while process.poll() is None and time.monotonic() < deadline:
-                peak = max(peak, tree_rss_mb(process.pid))
+                used = tree_rss_mb(process.pid)
+                if confirm_above is not None and used > confirm_above:
+                    used = tree_rss_mb(process.pid, 'pss')
+                peak = max(peak, used)
                 time.sleep(sample_s)
         finally:
             code = process.poll()
@@ -294,6 +308,62 @@ def stage_problem(problem_dir, cache=None):
             shutil.copytree(problem_dir, target / problem_dir.name)
             (target / 'complete').write_text('')
     return target / problem_dir.name
+
+
+HARNESS_SOURCE = HERE / 'frontieror/harness.py'
+HARNESS_KEYS = {'config', 'fallback', 'validator'}
+# The problem's checker as the harness's validator: local measurements only (it is never written to algorithms/).
+CHECKER_VALIDATOR = '''# Local measurement only: the problem's official checker as the runtime harness's validator.
+# A validator judges the decisions and computes their objective; the reported objective_value is not its business
+# (the harness replaces it), so a solution the checker rejects with a different recomputed objective is checked again
+# with that objective.
+import json, math, os, subprocess, sys, tempfile
+
+PYTHON = {python!r}
+CHECKER = {checker!r}
+
+
+def verdict(solution):
+    args = dict(zip(sys.argv[1::2], sys.argv[2::2]))
+    with tempfile.TemporaryDirectory() as folder:
+        given, result = os.path.join(folder, 'solution.json'), os.path.join(folder, 'result.json')
+        with open(given, 'w') as f:
+            json.dump(solution, f)
+        done = subprocess.run([PYTHON, CHECKER, '--instance_path', args['--instance'], '--solution_path', given,
+                               '--result_path', result], capture_output=True, text=True, timeout=120, cwd=folder)
+        if done.returncode != 0:
+            return {{'feasible': False, 'violations': [f'checker exited with code {{done.returncode}}: '
+                                                     f'{{done.stderr[-300:]}}']}}
+        with open(result) as f:
+            return json.load(f)
+
+
+def check(instance, solution):
+    found = verdict(solution)
+    computed = found.get('computed_objective_value')
+    if (not found.get('feasible') and isinstance(computed, (int, float)) and math.isfinite(computed)
+            and computed != solution.get('objective_value')):
+        found = verdict(dict(solution, objective_value=computed))
+    if not found.get('feasible'):
+        problems = found.get('violations') or found.get('violated_constraints') or ['no details']
+        return False, None, '; '.join(str(v)[:200] for v in problems[:5])
+    return True, found.get('computed_objective_value'), ''
+'''
+
+
+def harness_event(log, work):
+    """The report the runtime harness prints last ([harness] {json}), with the stack dumps it asked for."""
+    text = (log.read_text(errors='replace') if log.is_file() else '').replace(str(work), '/work')
+    lines = [line for line in text.splitlines() if line.startswith('[harness] {')]
+    try:
+        event = json.loads(lines[-1][len('[harness] '):])
+    except (IndexError, ValueError):
+        return {'error': 'the harness printed no report'}
+    start = text.find('[harness] stack of')
+    if start >= 0:
+        end = text.find('[harness] {', start)
+        event['stack'] = text[start:end if end >= 0 else None][:2000]
+    return event
 
 
 def algorithm_python(starter):
@@ -417,6 +487,7 @@ class FrontierORTask(Evaluation):
         if type(self.instance_jobs) is not int or self.instance_jobs < 1:
             raise ValueError('instance_jobs must be a positive integer')
         self.data_loader = data_loader(self.starter)
+        self.harness, harness_protocol = self.harness_files(opts.get('harness'))
 
         template = TEMPLATE.strip() + '\n'
         super().__init__(template_program=template,
@@ -436,10 +507,34 @@ class FrontierORTask(Evaluation):
                   'data_loader_sha256': hashlib.sha256(self.data_loader.encode()).hexdigest(),
                   'python_version': self.python_version, 'packages': image['packages'],
                   'pin_cpus': self.pin_cpus, 'memory_mb': self.memory_mb}
+        if self.harness:
+            config['harness'] = harness_protocol
         self.protocol_id = hashlib.sha256(json.dumps(config, sort_keys=True).encode()).hexdigest()
 
     def validate(self, code):
         return validate_program(code, self.template_program, self.allowed_modules)
+
+    def harness_files(self, spec):
+        """({file name: text} written next to candidate.py, what identifies them in protocol_id), or (None, None)
+        when the harness is off."""
+        if not spec:
+            return None, None
+        spec = {} if spec is True else dict(spec)
+        if set(spec) - HARNESS_KEYS:
+            raise ValueError(f'harness: unknown keys {sorted(set(spec) - HARNESS_KEYS)}; known: {sorted(HARNESS_KEYS)}')
+        config = {**spec.get('config', {}), 'direction': self.direction}
+        files = {'solve.py': HARNESS_SOURCE.read_text(), 'harness.json': json.dumps(config, sort_keys=True)}
+        if spec.get('fallback'):
+            files['fallback.py'] = (HERE / spec['fallback']).read_text()
+        if spec.get('validator') == 'checker':  # machine paths inside: identified by the checker's hash instead
+            files['validator.py'] = CHECKER_VALIDATOR.format(python=str(self.python), checker=str(self.checker))
+        elif spec.get('validator'):
+            files['validator.py'] = (HERE / spec['validator']).read_text()
+        digest = lambda text: hashlib.sha256(text.encode()).hexdigest()
+        protocol = {name: digest(text) for name, text in files.items() if name != 'validator.py'}
+        if 'validator.py' in files:
+            protocol['validator.py'] = 'checker' if spec['validator'] == 'checker' else digest(files['validator.py'])
+        return files, protocol
 
     def baseline_program(self):
         return self._baseline
@@ -500,7 +595,12 @@ class FrontierORTask(Evaluation):
             algorithm, given, out, scratch = (work / d for d in ('algorithm', 'in', 'out', 'tmp'))
             for d in (algorithm, given, out, scratch):
                 d.mkdir()
-            (algorithm / 'solve.py').write_text((code.rstrip() + self.data_loader).rstrip() + '\n')
+            if self.harness:
+                for file, text in self.harness.items():
+                    (algorithm / file).write_text(text)
+                (algorithm / 'candidate.py').write_text(code.rstrip() + '\n')
+            else:
+                (algorithm / 'solve.py').write_text((code.rstrip() + self.data_loader).rstrip() + '\n')
             shutil.copyfile(instance, given / 'instance.json')
             read_only(algorithm)
             read_only(given)
@@ -515,7 +615,7 @@ class FrontierORTask(Evaluation):
                 if cpus is not None:
                     command = ['taskset', '-c', ','.join(map(str, cpus)), *command]
                 started = time.monotonic()
-                code_, peak_mb = run(command, algorithm, env, limit, work / 'log.txt')
+                code_, peak_mb = run(command, algorithm, env, limit, work / 'log.txt', confirm_above=self.memory_mb)
                 wall = time.monotonic() - started
             if peak_mb > self.memory_mb:
                 # The sandbox kills a program over its memory limit; here it is found after the run.
@@ -529,6 +629,8 @@ class FrontierORTask(Evaluation):
             reference = self.references[name]
             solution = {'solution': json.loads((out / 'solution.json').read_text())} \
                 if self.keep_solutions and status == 'ok' else {}
+            if self.harness:
+                solution['harness'] = harness_event(work / 'log.txt', work)
             return {**solution, 'status': status, 'message': message, 'objective': objective, 'reference': reference,
                     'score': instance_score(objective if status == 'ok' else None, reference, self.direction),
                     'wall_s': round(wall, 3), 'time_limit_s': limit, 'peak_mb': round(peak_mb, 1),
